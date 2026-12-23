@@ -2,9 +2,12 @@ import threading
 import time
 import subprocess
 import logging
+import queue
+import signal
+from collections import deque
 from picamera2 import Picamera2
 from picamera2.previews import DrmPreview
-from camera_config import aplicar_camara_config, CONFIG, picam2, load_config, changeRunningCamera, resolve_storage_dir, build_audio_monitor_plan, resolve_audio_monitor_plan
+from camera_config import aplicar_camara_config, CONFIG, picam2, load_config, changeRunningCamera, resolve_storage_dir, build_audio_monitor_plan, resolve_audio_monitor_plan, AudioMonitor
 from camera_utils import release_camera_resources
 import os
 import shutil
@@ -33,6 +36,364 @@ def remux_recording_to_mp4(temp_path, final_path):
         return False
 
 
+def remux_segments(segments, final_path):
+    """Une los segmentos (1 o más) en el MP4 final."""
+    if not segments:
+        return False
+    if len(segments) == 1:
+        return remux_recording_to_mp4(segments[0], final_path)
+    list_path = final_path + ".txt"
+    with open(list_path, "w") as f:
+        for s in segments:
+            f.write(f"file '{os.path.abspath(s)}'\n")
+    try:
+        subprocess.run([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
+            "-f", "concat", "-safe", "0", "-i", list_path,
+            "-c", "copy", "-movflags", "+faststart", final_path
+        ], check=True)
+        logger.info("✅ Segmentos unidos en MP4: %s", final_path)
+        return True
+    except subprocess.CalledProcessError as e:
+        logger.error("❌ Error concatenando segmentos: %s", e)
+        return False
+    finally:
+        try:
+            os.remove(list_path)
+        except Exception:
+            pass
+
+
+def build_rec_cmd(path, width, height, fps, config, audio_plan):
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning", "-nostats",
+        "-thread_queue_size", "8",
+        "-f", "rawvideo", "-pix_fmt", "yuv420p",
+        "-s", f"{width}x{height}", "-framerate", str(fps),
+        "-i", "-",
+    ]
+    mic = config.get("mic")
+    if mic:
+        cmd += [
+            "-thread_queue_size", "4096",
+            "-f", "alsa", "-ar", "48000", "-ac", "2",
+            "-itsoffset", "0.200",
+            "-i", audio_plan.get("monitor_source") or mic,
+        ]
+    cmd += [
+        "-c:v", "libx264", "-preset", config.get("preset") or "superfast",
+        "-crf", "20", "-tune", "zerolatency", "-g", str(int(fps) * 2),
+    ]
+    if mic:
+        cmd += [
+            "-c:a", "aac", "-b:a", AUDIO_BITRATE,
+            "-af", "aresample=async=1000",
+            "-map", "0:v", "-map", "1:a",
+        ]
+    cmd += ["-max_muxing_queue_size", "4096", path]
+    return cmd
+
+
+def _pi_power_status():
+    """Flags de energía/temperatura de la Pi para el log de diagnóstico."""
+    parts = []
+    try:
+        out = subprocess.run(["vcgencmd", "get_throttled"], capture_output=True,
+                             text=True, timeout=1).stdout
+        val = int(out.strip().split("=")[1], 16)
+        if val & 0x1:
+            parts.append("SUBTENSION")
+        if val & 0x4:
+            parts.append("THROTTLED")
+        if val & 0x8:
+            parts.append("TEMP_LIMIT")
+    except Exception:
+        pass
+    try:
+        with open("/sys/class/thermal/thermal_zone0/temp") as f:
+            parts.append(f"{int(f.read()) / 1000:.0f}C")
+    except Exception:
+        pass
+    return " ".join(parts)
+
+
+class RecWriter:
+    """Escribe frames a ffmpeg con timeline CFR exacto y sobrevive a caídas del encoder."""
+
+    def __init__(self, build_cmd, base_path, fps, max_queue=45, max_restarts=5):
+        self.build_cmd = build_cmd
+        self.base = base_path
+        self.fps = float(fps)
+        self.q = queue.Queue(maxsize=max_queue)   # ~1.5s de frames a 30fps
+        self.max_restarts = max_restarts
+        self.segments = []
+        self.proc = None
+        self.log = open("rec_log.txt", "wb")   # un log por grabación; los segmentos lo comparten
+        self.log.write(f"=== REC {time.strftime('%Y-%m-%d %H:%M:%S')} fps={fps} ===\n".encode())
+        self.log.flush()
+        self.stop_evt = threading.Event()
+        self.done = threading.Event()
+        self.dead = False
+        self.write_started = None
+        self.t0 = None
+        self.written = 0
+        self.last = None
+        self.n_dup = self.n_skip = self.n_qdrop = self.restarts = 0
+        self.events = deque()                 # (t, tipo, cantidad) para health()
+        self._ev_lock = threading.Lock()
+        self._first_pending = True            # hasta que ffmpeg lea el primer frame
+        self._last_push_ts = None
+        self._wsum = 0.0
+        self._wn = 0
+        self._wmax = 0.0
+        self._last_diag = time.monotonic()
+        self._spawn()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.watchdog = threading.Thread(target=self._watch, daemon=True)
+        self.thread.start()
+        self.watchdog.start()
+
+    # --- salud (la lee el overlay) ---
+    def _note(self, kind, n=1):
+        # durante el arranque de ffmpeg la cola se llena sin que sea un problema real
+        if self._first_pending and kind == "qdrop":
+            return
+        with self._ev_lock:
+            self.events.append((time.monotonic(), kind, n))
+
+    def health(self):
+        """Estado de los últimos 10s: ok / warn / crit.
+        - enc_drops: frames descartados porque ffmpeg no llega (encoder/disco)
+        - cam_gaps:  frames que la cámara/loop de captura nunca entregó"""
+        now = time.monotonic()
+        sg = qd = rs = 0
+        with self._ev_lock:
+            while self.events and now - self.events[0][0] > 15.0:
+                self.events.popleft()
+            for t, kind, n in self.events:
+                if now - t > 10.0:
+                    continue
+                if kind == "sgap":
+                    sg += n
+                elif kind == "qdrop":
+                    qd += n
+                elif kind == "restart":
+                    rs += n
+        fill = self.q.qsize() / max(1, self.q.maxsize)
+        fps = self.fps
+        cands = []
+        if self.dead:
+            cands.append(("crit", "ENCODER CAIDO"))
+        if rs:
+            cands.append(("crit", "ENCODER REINICIADO"))
+        if not self._first_pending:
+            if qd >= fps * 0.5 or fill >= 0.9:
+                cands.append(("crit", "ENCODER SATURADO"))
+            elif qd >= 3:
+                cands.append(("warn", "ENCODER LENTO"))
+        if sg >= fps:
+            cands.append(("crit", "CAPTURA PIERDE FRAMES"))
+        elif sg >= 6:
+            cands.append(("warn", "CAPTURA PIERDE FRAMES"))
+        rank = {"warn": 1, "crit": 2}
+        level, msg = ("ok", "")
+        if cands:
+            level, msg = max(cands, key=lambda c: rank[c[0]])
+        return {"active": True, "level": level, "message": msg,
+                "enc_drops": qd, "cam_gaps": sg, "restarts": self.restarts,
+                "queue": round(fill, 2)}
+
+    def _log_diag(self, now):
+        dt = max(now - self._last_diag, 0.001)
+        self._last_diag = now
+        n, tot, mx = self._wn, self._wsum, self._wmax
+        self._wn, self._wsum, self._wmax = 0, 0.0, 0.0
+        h = self.health()
+        log = logger.warning if h["level"] != "ok" else logger.info
+        try:
+            load = os.getloadavg()[0]
+        except Exception:
+            load = 0.0
+        msg = ("Rec diag: out=%.1ffps write_avg=%.0fms write_max=%.0fms cola=%d/%d "
+               "cam_gaps=%d enc_drops=%d load=%.1f %s" % (
+                   n / dt, (tot / n * 1000) if n else 0.0, mx * 1000,
+                   self.q.qsize(), self.q.maxsize, h["cam_gaps"], h["enc_drops"],
+                   load, _pi_power_status()))
+        log(msg)
+        try:
+            self.log.write((time.strftime("%H:%M:%S ") + msg + "\n").encode())
+            self.log.flush()
+        except Exception:
+            pass
+
+    # --- ffmpeg ---
+    def _spawn(self):
+        path = f"{self.base}_p{len(self.segments) + 1}.mkv"
+        self.segments.append(path)
+        self.proc = subprocess.Popen(
+            self.build_cmd(path), stdin=subprocess.PIPE,
+            stdout=self.log, stderr=subprocess.STDOUT
+        )
+        self.t0, self.written, self.last = None, 0, None   # re-anclar timeline
+        self._first_pending = True
+
+    def _kill(self):
+        p = self.proc
+        try:
+            p.stdin.close()
+        except Exception:
+            pass
+        try:
+            p.kill()
+            p.wait(timeout=2)
+        except Exception:
+            pass
+
+    def _restart(self):
+        self.restarts += 1
+        self._note("restart")
+        logger.error("❌ ffmpeg murió/trabado, segmento nuevo (%d/%d)", self.restarts, self.max_restarts)
+        self._kill()
+        if self.restarts > self.max_restarts:
+            self.dead = True
+            return False
+        try:                       # frames viejos: se tiran
+            while True:
+                self.q.get_nowait()
+        except queue.Empty:
+            pass
+        self._spawn()
+        return True
+
+    def _write(self, frame):
+        t = time.monotonic()
+        self.write_started = t
+        try:
+            self.proc.stdin.write(memoryview(frame))
+            return True
+        except (BrokenPipeError, OSError, ValueError):
+            return False
+        finally:
+            self.write_started = None
+            if not self._first_pending:
+                dt = time.monotonic() - t
+                self._wsum += dt
+                self._wn += 1
+                if dt > self._wmax:
+                    self._wmax = dt
+
+    # --- hilos ---
+    def _run(self):
+        while not self.dead:
+            try:
+                frame, ts = self.q.get(timeout=0.2)
+            except queue.Empty:
+                if self.stop_evt.is_set():
+                    break
+                continue
+            if self.t0 is None:
+                self.t0 = ts - int(self.written * 1e9 / self.fps)
+            target = round((ts - self.t0) / 1e9 * self.fps)   # índice que le toca a este frame
+            if target < self.written:                          # su slot ya estaba cubierto
+                self.n_skip += 1
+                continue
+            fill = target - self.written                       # huecos a rellenar
+            if fill > 1:
+                logger.warning("⚠️ Rellenando %d frames (hueco de %.0f ms)", fill, fill * 1000 / self.fps)
+            ok = True
+            for _ in range(fill):
+                ok = self._write(self.last if self.last is not None else frame)
+                if not ok:
+                    break
+                self.written += 1
+                self.n_dup += 1
+            if ok:
+                ok = self._write(frame)
+                if ok:
+                    self.written += 1
+            if not ok:
+                if not self._restart():
+                    break
+                continue
+            self.last = frame
+            if self._first_pending:
+                # ffmpeg ya está leyendo: se tira lo acumulado durante su arranque
+                # y el timeline sigue desde el frame vivo (sin ráfaga de repetidos)
+                self._first_pending = False
+                try:
+                    while True:
+                        self.q.get_nowait()
+                except queue.Empty:
+                    pass
+                self.t0 = None
+        self.done.set()
+
+    def _watch(self):
+        while not self.done.is_set():
+            time.sleep(0.5)
+            ws = self.write_started
+            if ws and time.monotonic() - ws > 3.0:
+                logger.error("⚠️ write a ffmpeg trabado >3s, matando encoder")
+                try:
+                    self.proc.kill()      # el write salta con BrokenPipe y _run reinicia
+                except Exception:
+                    pass
+            now = time.monotonic()
+            if now - self._last_diag >= 10.0:
+                try:
+                    self._log_diag(now)
+                except Exception:
+                    pass
+
+    # --- API ---
+    def push(self, frame, ts):
+        if self._last_push_ts is not None:
+            missed = round((ts - self._last_push_ts) / 1e9 * self.fps) - 1
+            if missed > 0:
+                self._note("sgap", missed)      # la cámara/loop no entregó esos frames
+        self._last_push_ts = ts
+        try:
+            self.q.put_nowait((frame, ts))
+        except queue.Full:            # encoder atrasado: tiro el más viejo, el pacing rellena luego
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                pass
+            self.n_qdrop += 1
+            self._note("qdrop")
+            try:
+                self.q.put_nowait((frame, ts))
+            except queue.Full:
+                pass
+
+    def stats(self):
+        return (f"frames={self.written} dup={self.n_dup} skip={self.n_skip} "
+                f"qdrop={self.n_qdrop} restarts={self.restarts}")
+
+    def stop(self):
+        self.stop_evt.set()
+        self.thread.join(timeout=15)
+        p = self.proc
+        try:
+            p.stdin.close()
+        except Exception:
+            pass
+        try:
+            p.send_signal(signal.SIGINT)     # cierre limpio (el audio alsa no da EOF solo)
+            p.wait(timeout=10)
+        except Exception:
+            try:
+                p.kill()
+                p.wait(timeout=2)
+            except Exception:
+                pass
+        try:
+            self.log.close()
+        except Exception:
+            pass
+        return [s for s in self.segments if os.path.exists(s) and os.path.getsize(s) > 0]
+
+
 def start_drm_preview(picam2):
     if picam2 is None:
         return False
@@ -46,7 +407,7 @@ def start_drm_preview(picam2):
             except Exception:
                 pass
         time.sleep(0.2)
-        picam2.start_preview(DrmPreview(x=0, y=0, width=2560, height=1440)) #LA SALIDA POR HDMI ESTA FIJADO A 2k
+        picam2.start_preview(DrmPreview(x=0, y=0, width=1920, height=1080)) #LA SALIDA POR HDMI ESTA FIJADO A 2k
         logger.info("✅ DrmPreview iniciado para HDMI")
         return True
     except Exception as e:
@@ -63,6 +424,19 @@ def request_hdmi_restart():
 
 video_thread = None
 video_thread_running = threading.Event()
+
+# Writer de grabación activo (lo lee el overlay para mostrar alertas del encoder)
+_active_writer = None
+
+
+def get_rec_health():
+    w = _active_writer
+    if w is None:
+        return {"active": False}
+    try:
+        return w.health()
+    except Exception:
+        return {"active": False}
 
 # Overlay control
 overlay_thread = None
@@ -100,7 +474,7 @@ def video_stream_thread():
     video_thread_running.set()
     logger.info("📡 Hilo de captura de rec iniciado.")
     
-    global picam2, recTake
+    global picam2, recTake, _active_writer
     from gpio_control import start_blink, stop_blink
 
     CONFIG = load_config()
@@ -124,7 +498,8 @@ def video_stream_thread():
     camera_config.picam2 = picam2
     config = picam2.create_video_configuration(
         main={"format": "YUV420", "size": (WIDTH, HEIGHT)},
-        controls={"FrameRate": int(TARGET_FPS)}
+        controls={"FrameRate": int(TARGET_FPS)},
+        buffer_count=8,
     )
     picam2.configure(config)
     picam2.start()
@@ -150,120 +525,78 @@ def video_stream_thread():
     
     stop_error = False
     recording = False
-    ffmpeg_proc = None
-    monitor_proc = None
-    temp_output_name = None
+    writer = None
+    monitor = None
     final_output_name = None
     
     try:
         while video_thread_running.is_set() and not stop_error:
-            frame = picam2.capture_array("main")
+            request = picam2.capture_request()
+            try:
+                frame = request.make_array("main")
+                sensor_ts = request.get_metadata().get("SensorTimestamp") or time.monotonic_ns()
+            finally:
+                request.release()
             # DrmPreview maneja la salida HDMI automáticamente
             
             if recTake and not recording:
                 print("🎬 Iniciando grabación...")
                 carpeta = resolve_storage_dir("videos", load_config())
                 os.makedirs(carpeta, exist_ok=True)
-                temp_output_name = os.path.join(carpeta, time.strftime("record_%Y%m%d_%H%M%S.mkv"))
-                final_output_name = temp_output_name[:-4] + ".mp4"
-                # Reordenado y optimizado
-                cmd = [
-                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning", "-nostats",
-                    "-thread_queue_size", "8",
-                    "-f", "rawvideo",
-                    "-pix_fmt", "yuv420p",
-                    "-s", f"{WIDTH}x{HEIGHT}",
-                    "-framerate", str(TARGET_FPS),
-                    "-i", "-",  # Entrada de video
-                ]
+                base = os.path.join(carpeta, time.strftime("record_%Y%m%d_%H%M%S"))
+                final_output_name = base + ".mp4"
 
-                if CONFIG.get("mic"):
-                    audio_input_device = audio_plan.get("monitor_source") or CONFIG.get("mic")
-                    cmd.extend([
-                        "-thread_queue_size", "4096",
-                        "-f", "alsa",
-                        "-ac", "2", # Tu log dice que el mic es stereo
-                        "-i", audio_input_device, # Entrada de audio
-                    ])
-
-                # Salida y Códecs
-                cmd.extend([
-                    "-c:v", "libx264",
-                    "-preset", CONFIG.get("preset"), # CAMBIO CRÍTICO para no perder FPS
-                    "-crf", "20",           # Un poco más de compresión para ayudar
-                    "-tune", "zerolatency", # Ideal para capturas en tiempo real
-                ])
-
-                if CONFIG.get("mic"):
-                    cmd.extend([
-                        "-c:a", "aac",
-                        "-b:a", AUDIO_BITRATE,
-                        "-map", "0:v", "-map", "1:a"
-                    ])
-                cmd.append(temp_output_name)
                 if audio_plan.get("enabled"):
                     monitor_output = audio_plan.get("monitor_output") or "default"
-                    monitor_cmd = [
-                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning", "-nostats",
-                        "-thread_queue_size", "4096",
-                        "-f", "alsa", "-ar", "48000", "-ac", "1",
-                        "-i", audio_plan.get("monitor_source"),
-                        "-vn",
-                        "-f", "alsa", "-acodec", "pcm_s16le", "-ar", "48000", "-ac", "1",
-                        monitor_output
-                    ]
-                    with open("audio_monitor_log.txt", "wb") as f:
-                        monitor_proc = subprocess.Popen(monitor_cmd, stdout=f, stderr=subprocess.STDOUT)
-                        if monitor_proc.poll() is not None:
-                            logger.warning("El proceso del monitor de audio para grabación falló al arrancar; se desactiva")
-                            monitor_proc = None
-                with open("rec_log.txt", "wb") as f:
-                    ffmpeg_proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=f, stderr=subprocess.STDOUT)
+                    monitor_source = audio_plan.get("monitor_source")
+
+                    def build_monitor_cmd(gain, src=monitor_source, out=monitor_output):
+                        return [
+                            "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning", "-nostats",
+                            "-thread_queue_size", "4096",
+                            "-f", "alsa", "-ar", "48000", "-ac", "1",
+                            "-i", src,
+                            "-vn", "-af", f"volume={gain:.2f}",
+                            "-f", "alsa", "-acodec", "pcm_s16le", "-ar", "48000", "-ac", "1",
+                            out
+                        ]
+
+                    monitor = AudioMonitor(build_monitor_cmd)
+                    monitor.start()
+
+                writer = RecWriter(
+                    lambda p: build_rec_cmd(p, WIDTH, HEIGHT, TARGET_FPS, CONFIG, audio_plan),
+                    base, TARGET_FPS
+                )
+                _active_writer = writer
                 recording = True
                 start_blink()
+
             elif not recTake and recording:
                 print("🛑 Deteniendo grabación...")
-                if ffmpeg_proc and ffmpeg_proc.stdin:
-                    try:
-                        ffmpeg_proc.stdin.close()
-                    except:
-                        pass
-                for p in [ffmpeg_proc, monitor_proc]:
-                    if p:
+                _active_writer = None
+                segs = writer.stop()
+                logger.info("Rec stats: %s", writer.stats())
+                if monitor:
+                    monitor.stop()
+                if remux_segments(segs, final_output_name):
+                    for s in segs:
                         try:
-                            p.terminate()
-                            p.wait(timeout=2)
-                        except subprocess.TimeoutExpired:
-                            p.kill()
-                if temp_output_name and final_output_name and os.path.exists(temp_output_name):
-                    if remux_recording_to_mp4(temp_output_name, final_output_name):
-                        try:
-                            os.remove(temp_output_name)
+                            os.remove(s)
                         except Exception:
                             pass
-                ffmpeg_proc = None
-                temp_output_name = None
+                writer = None
+                monitor = None
                 final_output_name = None
                 recording = False
                 stop_blink()
-            if recording and ffmpeg_proc:
-                try:
-                    ffmpeg_proc.stdin.write(memoryview(frame))
-                except Exception as e:
-                    print("⚠️ Error escribiendo a ffmpeg_proc stdin:", e)
-                    recording = False
+
+            if recording and writer:
+                if writer.dead:
+                    logger.error("❌ Encoder irrecuperable, se corta la grabación")
                     recTake = False
-                    if ffmpeg_proc and ffmpeg_proc.stdin:
-                        try:
-                            ffmpeg_proc.stdin.close()
-                        except:
-                            pass
-                    try:
-                        ffmpeg_proc.terminate()
-                        ffmpeg_proc.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        ffmpeg_proc.kill()
-                    ffmpeg_proc = None
+                else:
+                    writer.push(frame, sensor_ts)
             # DrmPreview maneja la salida HDMI automáticamente
     except Exception as e:
         stop_error = True
@@ -272,6 +605,22 @@ def video_stream_thread():
         changeRunningCamera(False)
     finally:
         video_thread_running.clear()
+        _active_writer = None
+        # si se cortó el hilo grabando, cerrar y rescatar lo grabado
+        if writer:
+            try:
+                segs = writer.stop()
+                logger.info("Rec stats: %s", writer.stats())
+                if final_output_name and remux_segments(segs, final_output_name):
+                    for s in segs:
+                        try:
+                            os.remove(s)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+        if monitor:
+            monitor.stop()
         try:
             release_camera_resources(picam2, wait_seconds=0.2)
         except Exception:

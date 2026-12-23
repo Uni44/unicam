@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import json
 import logging
+import os
 import threading
 import time
 import urllib.request
@@ -84,7 +85,7 @@ leds = {}
 optics_lock = threading.Lock()
 blinking = False
 BLINK_LED_NAME = "rec"
-FOCUS_MODE = "autofocus"
+FOCUS_MODE = "manual"
 ZOOM_SPEED_MODE = "fast"
 zooming_in = False
 zooming_out = False
@@ -96,10 +97,18 @@ BUTTON_ACTIVE_STATE = {}
 BUTTON_DEBOUNCE_SECONDS = 0.15
 
 PHYSICAL_ZOOM_MAX = 3.5
+# Calibrado con calibrate_focuser_range.py: el motor responde de verdad
+# desde raw=0 hasta raw=20000 (antes solo usábamos 3000-20000). 0.56 es el
+# zoom óptico que le corresponde a raw=0 siguiendo la misma recta que ya
+# usábamos entre 1.0x (raw 3000) y 3.5x (raw 20000). Por debajo de este
+# valor no hay más recorrido: el motor está pegado contra el freno.
+PHYSICAL_ZOOM_MIN = 0.56
 DIGITAL_ZOOM_MAX = 2.5
 TOTAL_ZOOM_MAX = 6.0
-FOCUS_STEP = 0.05
-FOCUS_INTERVAL = 0.08  # solo se usa si no hay focuser real conectado (modo simulado)
+# FOCUS_STEP/FOCUS_INTERVAL fijos reemplazados por get_focus_step()/get_focus_interval(),
+# que ahora dependen de ZOOM_SPEED_MODE igual que el zoom (ver más abajo). El toggle de
+# velocidad (botón speed_zoom / LED extra_speed_focus) pasa a controlar también el
+# control fino de foco cuando está en "slow".
 FOCUSER_BUS = 1
 focuser = None
 autofocus_engine = None
@@ -110,8 +119,8 @@ OPT_FOCUS = getattr(Focuser, "OPT_FOCUS", 0x1001) if Focuser is not None else 0x
 # Estado centralizado de óptica para overlay/GPIO/futuro hardware real.
 OPTICS_STATE = {
     "zoom": 1.0,
-    "focus": "AF-C",
-    "focus_mode": "AF-C",
+    "focus": "MF",
+    "focus_mode": "manual",
     "zoom_mode": "optical",
     "optical_zoom": 1.0,
     "focus_position": 0.0,
@@ -178,19 +187,80 @@ def toggle_zoom_speed():
     return set_zoom_speed("fast" if ZOOM_SPEED_MODE == "slow" else "slow")
 
 
+
+# --- Curvas de aceleración por tiempo mantenido (tap -> hold -> hold largo) ---
+# Cada entrada es (segundos_mantenido_desde, step, intervalo_entre_pasos).
+# _dynamics_from_curve() se queda con la última entrada cuyo umbral ya se
+# cumplió (no interpola entre puntos) -> es más simple de calibrar a mano
+# probando contra el hardware real que una curva continua.
+# SLOW/FAST siguen existiendo (punto 10 de la spec): dos curvas distintas,
+# no una on/off. FAST tiene más recorrido en el tramo alto; SLOW se queda
+# corto para que sea de verdad el modo de precisión.
+# Valores iniciales a ojo, no medidos con el motor real todavía. Hay que
+# probarlos en el focuser real y ajustar step/interval por tramo -> lo
+# más importante para calibrar bien es loggear step/interval efectivo
+# (líneas de _focus_loop/_zoom_loop) y mirar que la velocidad resultante
+# (step/interval) suba de forma pareja entre tramos, sin saltos raros.
+FOCUS_ACCEL_CURVE = {
+    "fast": [
+        (0.0, 0.008, 0.08),   # tap / microajuste
+        (0.3, 0.02, 0.08),    # hold corto -> lento
+        (0.8, 0.05, 0.07),    # hold medio -> rápido
+        (1.5, 0.08, 0.06),    # hold largo -> máximo permitido (tope, no sigue creciendo)
+    ],
+    "slow": [
+        (0.0, 0.005, 0.12),
+        (0.3, 0.010, 0.15),
+        (0.8, 0.015, 0.18),
+    ],
+}
+
+ZOOM_ACCEL_CURVE = {
+    "fast": [
+        (0.0, 0.05, 0.08),
+        (0.3, 0.15, 0.08),
+        (0.8, 0.30, 0.07),
+        (1.5, 0.45, 0.06),
+    ],
+    "slow": [
+        (0.0, 0.02, 0.15),
+        (0.3, 0.03, 0.2),
+        (0.8, 0.05, 0.22),
+    ],
+}
+
+
+def _dynamics_from_curve(curve_table, elapsed):
+    """Devuelve (step, interval) según cuánto tiempo lleva mantenido el
+    botón, siguiendo la curva de aceleración del modo actual (slow/fast)."""
+    curve = curve_table[ZOOM_SPEED_MODE]
+    step, interval = curve[0][1], curve[0][2]
+    for threshold, s, i in curve:
+        if elapsed >= threshold:
+            step, interval = s, i
+        else:
+            break
+    return step, interval
+
+
 def get_zoom_step():
-    # Antes 0.2/0.1. Con la escritura I2C duplicada ya arreglada, el costo
-    # por paso (waitingForFree + roundtrip I2C) es fijo sin importar cuánto
-    # te muevas en cada uno -> pasos más grandes cubren la misma distancia
-    # total con menos pasos, o sea menos overhead acumulado = más rápido.
-    # track_zoom recalcula el foco predicho en cada paso sea grande o chico,
-    # así que esto no debería empeorar el seguimiento de foco si la tabla
-    # está bien calibrada (probalo después de recalibrar, no antes).
-    return 0.3 if ZOOM_SPEED_MODE == "fast" else 0.1
+    # Valor de tap (elapsed=0). Se mantiene para goto_preset() y cualquier
+    # otro llamador que mueva un solo paso sin loop de mantenido. El loop
+    # real (_zoom_loop) usa _dynamics_from_curve(ZOOM_ACCEL_CURVE, elapsed).
+    return ZOOM_ACCEL_CURVE[ZOOM_SPEED_MODE][0][1]
 
 
 def get_zoom_interval():
-    return 0.08 if ZOOM_SPEED_MODE == "fast" else 0.15
+    return ZOOM_ACCEL_CURVE[ZOOM_SPEED_MODE][0][2]
+
+
+def get_focus_step():
+    # Mismo criterio que get_zoom_step(): valor de tap, no el que usa el loop.
+    return FOCUS_ACCEL_CURVE[ZOOM_SPEED_MODE][0][1]
+
+
+def get_focus_interval():
+    return FOCUS_ACCEL_CURVE[ZOOM_SPEED_MODE][0][2]
 
 
 def _apply_zoom_to_active_cameras():
@@ -218,8 +288,170 @@ def ensure_focuser_ready():
     return None
 
 
-def _move_physical_zoom(direction):
+def _zoom_to_raw(zoom_value):
+    """Misma fórmula que usa _move_physical_zoom para mapear zoom óptico
+    (PHYSICAL_ZOOM_MIN-PHYSICAL_ZOOM_MAX) al valor crudo del registro
+    OPT_ZOOM (0-20000, rango real confirmado con calibrate_focuser_range.py)."""
+    clamped = max(PHYSICAL_ZOOM_MIN, min(PHYSICAL_ZOOM_MAX, zoom_value))
+    span = max(1e-6, PHYSICAL_ZOOM_MAX - PHYSICAL_ZOOM_MIN)
+    return int(round((clamped - PHYSICAL_ZOOM_MIN) * 20000 / span))
+
+
+def _focus_to_raw(focus_value):
+    """Misma fórmula que usa _move_physical_focus para mapear la posición
+    de foco (-1.0 a 1.0) al valor crudo del registro OPT_FOCUS."""
+    clamped = max(-1.0, min(1.0, focus_value))
+    return int(round((clamped + 1.0) * 20000 / 2.0))
+
+
+def goto_preset(zoom_target=None, focus_target=None):
+    """Mueve zoom y/o foco directo a una posición preestablecida.
+
+    IMPORTANTE (confirmado con test_simultaneous_move.py en hardware real):
+    el chip del focuser NO admite comandos superpuestos. Si se manda un
+    segundo comando (a cualquiera de los dos ejes) mientras el motor
+    todavía está terminando el anterior, el chip lo descarta en silencio
+    -> el eje simplemente no se mueve, sin error. Por eso acá cada set()
+    se manda con flag=1 (default), que espera a que el motor esté libre
+    ANTES de escribir el próximo comando. Es más lento que un movimiento
+    en paralelo (tiempo total = tiempo zoom + tiempo foco), pero es la
+    única forma de que ambos ejes lleguen de verdad a destino.
+
+    zoom_target: valor de zoom óptico deseado (PHYSICAL_ZOOM_MIN - PHYSICAL_ZOOM_MAX), o
+        None para no tocar el zoom.
+    focus_target: posición de foco deseada (-1.0 a 1.0), o None para no
+        tocar el foco.
+
+    Devuelve (zoom_final, focus_final) según quedó OPTICS_STATE.
+    """
     ensure_focuser_ready()
+
+    if autofocus_engine is not None:
+        autofocus_engine.abort_current_search()
+    if FOCUS_MODE == "autofocus" and focus_target is not None:
+        _stop_continuous_autofocus()
+
+    with optics_lock:
+        if zoom_target is not None:
+            target_zoom = max(PHYSICAL_ZOOM_MIN, min(TOTAL_ZOOM_MAX, float(zoom_target)))
+            target_optical_zoom = min(target_zoom, PHYSICAL_ZOOM_MAX)
+            if focuser is not None:
+                try:
+                    focuser.set(OPT_ZOOM, _zoom_to_raw(target_optical_zoom))
+                except Exception as exc:
+                    _log(f"Error moviendo zoom a preset: {exc}")
+            set_optics_state(optical_zoom=target_optical_zoom, zoom=target_zoom)
+
+        if focus_target is not None:
+            target_focus = max(-1.0, min(1.0, float(focus_target)))
+            if focuser is not None:
+                try:
+                    focuser.set(OPT_FOCUS, _focus_to_raw(target_focus))
+                except Exception as exc:
+                    _log(f"Error moviendo foco a preset: {exc}")
+            set_optics_state(
+                focus_position=target_focus,
+                focus="MF",
+                focus_mode="manual",
+            )
+
+    if zoom_target is not None:
+        _apply_zoom_to_active_cameras()
+
+    if autofocus_engine is not None and FOCUS_MODE == "autofocus" and zoom_target is not None:
+        # Antes: autofocus_engine.track_zoom(...) saltaba a un valor de tabla
+        # zoom->foco calibrada a una distancia fija — no sirve en un entorno
+        # real donde la distancia al sujeto cambia (ver nota en
+        # _move_physical_zoom). Ahora pedimos una recalibración real: mismo
+        # mecanismo que usa el zoom manual al soltar el botón.
+        autofocus_engine.resume_drop_detection()
+        autofocus_engine.notify_external_change(zoom_pos=_zoom_to_raw(OPTICS_STATE.get("optical_zoom", 1.0)))
+
+    _log(f"Preset aplicado: zoom={OPTICS_STATE.get('zoom')} focus={OPTICS_STATE.get('focus_position')}")
+    return OPTICS_STATE.get("zoom"), OPTICS_STATE.get("focus_position")
+
+
+# --- Presets de zoom/foco (guardar posición actual, cargarla después) ---
+# Se guardan en un JSON al lado de este archivo para que sobrevivan a un
+# reinicio del proceso (no solo en memoria).
+OPTICS_PRESETS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "optics_presets.json")
+_presets_lock = threading.Lock()
+
+
+def _load_presets_from_disk():
+    try:
+        with open(OPTICS_PRESETS_PATH, "r") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_presets_to_disk(presets):
+    try:
+        with open(OPTICS_PRESETS_PATH, "w") as f:
+            json.dump(presets, f, indent=2)
+        return True
+    except Exception as exc:
+        _log(f"No se pudieron guardar los presets en disco: {exc}")
+        return False
+
+
+OPTICS_PRESETS = _load_presets_from_disk()
+
+
+def list_presets():
+    """Devuelve una copia de todos los presets guardados."""
+    with _presets_lock:
+        return dict(OPTICS_PRESETS)
+
+
+def save_preset(slot, zoom=None, focus=None):
+    """Guarda en `slot` la posición actual de zoom/foco (o los valores
+    pasados explícitamente, si querés guardar algo distinto a lo que hay
+    ahora mismo en el lente). Sobrescribe el slot si ya existía."""
+    slot = str(slot)
+    if focus is None:
+        # El autofoco continuo mueve el lente directo por I2C sin pasar
+        # por set_optics_state(), así que OPTICS_STATE["focus_position"]
+        # puede estar desactualizado (stale) mientras AF está corriendo.
+        # Sincronizamos desde el hardware real antes de leerlo, para no
+        # guardar un preset con foco "0.0" fantasma.
+        _sync_focus_state_from_hardware()
+    zoom_value = float(zoom) if zoom is not None else float(OPTICS_STATE.get("zoom", 1.0))
+    focus_value = float(focus) if focus is not None else float(OPTICS_STATE.get("focus_position", 0.0))
+    preset = {"zoom": zoom_value, "focus": focus_value}
+    with _presets_lock:
+        OPTICS_PRESETS[slot] = preset
+        ok = _save_presets_to_disk(OPTICS_PRESETS)
+    _log(f"Preset '{slot}' guardado: zoom={zoom_value} focus={focus_value}")
+    return preset, ok
+
+
+def load_preset(slot):
+    """Mueve zoom/foco al preset guardado en `slot`. Devuelve (zoom_final,
+    focus_final) o None si ese slot no tiene nada guardado."""
+    slot = str(slot)
+    with _presets_lock:
+        preset = OPTICS_PRESETS.get(slot)
+    if preset is None:
+        _log(f"Preset '{slot}' no existe")
+        return None
+    return goto_preset(zoom_target=preset.get("zoom"), focus_target=preset.get("focus"))
+
+
+def delete_preset(slot):
+    """Borra un preset guardado. Devuelve True si existía y se borró."""
+    slot = str(slot)
+    with _presets_lock:
+        existed = OPTICS_PRESETS.pop(slot, None) is not None
+        ok = _save_presets_to_disk(OPTICS_PRESETS) if existed else True
+    return existed and ok
+
+
+def _move_physical_zoom(direction, step=None):
+    ensure_focuser_ready()
+    if step is None:
+        step = get_zoom_step()
 
     with optics_lock:
         current_total_zoom = float(OPTICS_STATE.get("zoom", OPTICS_STATE.get("optical_zoom", 1.0)))
@@ -227,24 +459,24 @@ def _move_physical_zoom(direction):
 
         if direction == "in":
             if current_total_zoom < PHYSICAL_ZOOM_MAX:
-                target_optical_zoom = round(min(PHYSICAL_ZOOM_MAX, current_optical_zoom + get_zoom_step()), 1)
+                target_optical_zoom = round(min(PHYSICAL_ZOOM_MAX, current_optical_zoom + step), 2)
                 target_zoom = target_optical_zoom
             else:
-                target_zoom = round(min(TOTAL_ZOOM_MAX, current_total_zoom + get_zoom_step()), 1)
+                target_zoom = round(min(TOTAL_ZOOM_MAX, current_total_zoom + step), 2)
                 target_optical_zoom = PHYSICAL_ZOOM_MAX
         elif direction == "out":
             if current_total_zoom <= PHYSICAL_ZOOM_MAX:
-                target_zoom = round(max(1.0, current_total_zoom - get_zoom_step()), 1)
+                target_zoom = round(max(PHYSICAL_ZOOM_MIN, current_total_zoom - step), 2)
                 target_optical_zoom = target_zoom
             else:
-                target_zoom = round(max(PHYSICAL_ZOOM_MAX, current_total_zoom - get_zoom_step()), 1)
+                target_zoom = round(max(PHYSICAL_ZOOM_MAX, current_total_zoom - step), 2)
                 target_optical_zoom = PHYSICAL_ZOOM_MAX
         else:
             return None
 
         if target_zoom <= PHYSICAL_ZOOM_MAX and focuser is not None:
             try:
-                mapped_value = int(round(3000 + (target_zoom - 1.0) * 17000 / max(1e-6, PHYSICAL_ZOOM_MAX - 1.0)))
+                mapped_value = _zoom_to_raw(target_zoom)
                 t0 = time.monotonic()
                 # flag=0: no esperamos a que el motor TERMINE de moverse, solo
                 # mandamos el comando y volvemos. Eso libera el hilo (y el lock)
@@ -257,10 +489,16 @@ def _move_physical_zoom(direction):
                 if elapsed > 0.05:
                     _log(f"ℹ️ focuser.set(zoom) tardó {elapsed*1000:.0f}ms en devolver el control (esperando al motor anterior)")
 
-                # Foco parfocal: sigue al zoom en vivo usando la tabla calibrada,
-                # sin hill-climb (no mide nitidez, solo salta a la posición predicha).
-                if autofocus_engine is not None and FOCUS_MODE == "autofocus":
-                    autofocus_engine.track_zoom(mapped_value)
+                # Antes acá se llamaba a autofocus_engine.track_zoom() para
+                # "seguir" el foco en vivo con una tabla zoom->foco calibrada
+                # a una sola distancia fija. Se sacó: en un entorno real la
+                # distancia al sujeto cambia todo el tiempo, así que saltar a
+                # un valor de tabla no tiene relación con la escena actual —
+                # no es un problema de calibración, es que el modelo (foco
+                # función solo del zoom) está mal. La corrección real pasa
+                # por stop_zoom() -> _trigger_af_recalibration_after_zoom(),
+                # que dispara un hill-climb contra la imagen real 0.4s
+                # después de soltar el botón.
             except Exception as exc:
                 _log(f"Error moviendo zoom físico: {exc}")
 
@@ -271,10 +509,17 @@ def _move_physical_zoom(direction):
 
 
 def _zoom_loop():
+    # start_time se fija una sola vez por hold: cada pulsación nueva arranca
+    # un thread nuevo (start_zoom mata el thread anterior antes de crear
+    # este), así que la curva de aceleración siempre reinicia desde el tap,
+    # nunca hereda velocidad de un hold anterior en la dirección contraria.
+    start_time = time.monotonic()
     while zooming_in or zooming_out:
         direction = "in" if zooming_in else "out"
-        _move_physical_zoom(direction)
-        _log(f"Zoom {direction} ({ZOOM_SPEED_MODE}) -> {OPTICS_STATE.get('zoom')}")
+        elapsed = time.monotonic() - start_time
+        step, interval = _dynamics_from_curve(ZOOM_ACCEL_CURVE, elapsed)
+        _move_physical_zoom(direction, step=step)
+        _log(f"Zoom {direction} ({ZOOM_SPEED_MODE}) step={step} elapsed={elapsed:.2f}s -> {OPTICS_STATE.get('zoom')}")
         # Pausa corta y chequeada en pedacitos (ver _sleep_interruptible) antes
         # de considerar un próximo paso. focuser.set() con flag=0 vuelve casi
         # instantáneo, así que sin esta pausa el loop siempre alcanza a
@@ -282,7 +527,7 @@ def _zoom_loop():
         # soltaste el botón — un tap corto terminaba moviendo 2 en vez de 1.
         # Esta pausa también sigue haciendo su trabajo original: frenar el
         # zoom digital puro, que no tiene motor que lo frene solo.
-        _sleep_interruptible(get_zoom_interval(), lambda: zooming_in or zooming_out)
+        _sleep_interruptible(interval, lambda: zooming_in or zooming_out)
     _log("Zoom detenido")
 
 
@@ -294,17 +539,27 @@ def start_zoom(direction):
     if _zoom_recal_timer is not None:
         _zoom_recal_timer.cancel()
         _zoom_recal_timer = None
+    if direction not in {"in", "out"}:
+        return
+
+    # Misma protección que en start_focus: si el thread anterior (esta
+    # misma dirección mantenida, o la contraria tocada justo antes)
+    # sigue vivo, lo frenamos y esperamos a que termine antes de pisar
+    # las flags con la dirección nueva.
+    if zoom_thread is not None and zoom_thread.is_alive():
+        zooming_in = False
+        zooming_out = False
+        zoom_thread.join(timeout=0.5)
+
     if direction == "in":
         zooming_in = True
         zooming_out = False
-    elif direction == "out":
+    else:
         zooming_out = True
         zooming_in = False
-    else:
-        return
-    if zoom_thread is None or not zoom_thread.is_alive():
-        zoom_thread = threading.Thread(target=_zoom_loop, daemon=True)
-        zoom_thread.start()
+
+    zoom_thread = threading.Thread(target=_zoom_loop, daemon=True)
+    zoom_thread.start()
     _log(f"Iniciando zoom {direction}")
 
 _zoom_recal_timer = None
@@ -355,15 +610,17 @@ def _sync_focus_state_from_hardware():
         _log(f"No se pudo sincronizar focus_position desde hardware: {exc}")
 
 
-def _move_physical_focus(direction):
+def _move_physical_focus(direction, step=None):
     ensure_focuser_ready()
+    if step is None:
+        step = get_focus_step()
 
     with optics_lock:
         current_focus = float(OPTICS_STATE.get("focus_position", 0.0))
         if direction == "in":
-            target_focus = round(min(1.0, current_focus + FOCUS_STEP), 2)
+            target_focus = round(min(1.0, current_focus + step), 2)
         elif direction == "out":
-            target_focus = round(max(-1.0, current_focus - FOCUS_STEP), 2)
+            target_focus = round(max(-1.0, current_focus - step), 2)
         else:
             return None
 
@@ -387,21 +644,37 @@ def _move_physical_focus(direction):
 
 
 def _focus_loop():
+    # Mismo criterio que _zoom_loop: start_time nuevo por hold, nunca
+    # heredado (start_focus mata el thread anterior antes de arrancar este).
+    start_time = time.monotonic()
     while focus_moving and focus_direction:
-        _move_physical_focus(focus_direction)
-        _log(f"Focus {focus_direction}")
-        _sleep_interruptible(FOCUS_INTERVAL, lambda: focus_moving and bool(focus_direction))
+        elapsed = time.monotonic() - start_time
+        step, interval = _dynamics_from_curve(FOCUS_ACCEL_CURVE, elapsed)
+        _move_physical_focus(focus_direction, step=step)
+        _log(f"Focus {focus_direction} ({ZOOM_SPEED_MODE}) step={step} elapsed={elapsed:.2f}s")
+        _sleep_interruptible(interval, lambda: focus_moving and bool(focus_direction))
     _log("Focus detenido")
 
 
 def start_focus(direction):
     global focus_moving, focus_direction, focus_thread
+    # Si había un movimiento en curso (mismo botón mantenido o el otro
+    # tocado justo antes de que el loop viejo llegue a re-chequear su
+    # while), lo frenamos y esperamos a que el thread termine DE VERDAD
+    # antes de tocar focus_direction. Si no, el thread viejo puede
+    # re-evaluar su condición con la dirección nueva ya pisada y colarse
+    # un paso extra en esa dirección antes de que arranque el thread
+    # "nuevo" (que en realidad es el mismo, reutilizado).
+    if focus_thread is not None and focus_thread.is_alive():
+        focus_moving = False
+        focus_direction = None
+        focus_thread.join(timeout=0.5)
+
     _sync_focus_state_from_hardware()
     focus_moving = True
     focus_direction = direction
-    if focus_thread is None or not focus_thread.is_alive():
-        focus_thread = threading.Thread(target=_focus_loop, daemon=True)
-        focus_thread.start()
+    focus_thread = threading.Thread(target=_focus_loop, daemon=True)
+    focus_thread.start()
     _log(f"Iniciando focus {direction}")
 
 
@@ -513,58 +786,6 @@ def _set_autofocus_state(active: bool):
         _sync_focus_state_from_hardware()
         set_optics_state(focus="MF", focus_mode="manual")
         set_led("autofocus", True)
-
-
-def calibrate_zoom_focus_table(zoom_steps=None, output_path=None):
-    """Corré esto UNA vez (apuntando a algo fijo y nítido a la distancia
-    típica de uso). Guarda un JSON permanente que el autofocus_engine
-    carga solo al iniciar. Volvé a correrlo solo si cambiás de lente
-    o de distancia de referencia.
-
-    Grilla de 250 en 250 (antes 1000): predict_focus() interpola LINEAL
-    entre los puntos calibrados más cercanos, así que cuanto más separados
-    estén, más error acumula la predicción en el medio de cada tramo -> eso
-    se nota como que el foco se corre un poco al zoomear, incluso con la
-    tabla cargada y funcionando bien. Con 250 hay ~4x más puntos, o sea
-    ~4x menos distancia (y error) entre calibraciones vecinas."""
-    global autofocus_engine
-
-    if autofocus_engine is None:
-        _log("No se puede calibrar: el autofoco continuo no está activo")
-        return None
-
-    ensure_focuser_ready()
-    zoom_steps = zoom_steps or list(range(3000, 20001, 250))
-    output_path = output_path or autofocus_engine.zoom_table_path
-
-    table = {}
-    for zoom_pos in zoom_steps:
-        try:
-            if focuser is not None:
-                focuser.set(OPT_ZOOM, zoom_pos)
-            time.sleep(0.5)  # asienta el motor de zoom
-
-            autofocus_engine.abort_current_search()
-            # no_improve_limit y settle_delay más generosos que en tiempo real:
-            # esto corre una sola vez, así que vale la pena tardar un poco más
-            # por punto a cambio de que cada uno quede bien preciso.
-            best_focus, best_score = autofocus_engine._hill_climb_search(
-                search_range=autofocus_engine.search_range,
-                coarse_step=autofocus_engine.step_size,
-                no_improve_limit=4,
-                settle_delay=0.08,
-            )
-            table[str(zoom_pos)] = best_focus
-            _log(f"Calibración zoom={zoom_pos} -> focus={best_focus} (score={best_score:.2f})")
-
-            with open(output_path, "w") as f:
-                json.dump(table, f, indent=2)
-        except Exception as exc:
-            _log(f"Error calibrando zoom={zoom_pos}: {exc}")
-
-    autofocus_engine.reload_zoom_table()
-    _log(f"Calibración completa: {len(table)} puntos guardados en {output_path}")
-    return table
 
 
 def _force_manual_af_mode():
@@ -855,7 +1076,9 @@ def on_press(name):
         set_optics_state(focus="MF", focus_mode="manual")
         # En modo manual el LED de autofocus debe estar apagado
         set_led("autofocus", True)
-        start_focus("in")
+        # Dirección física invertida a pedido: el botón "focus_in" mueve el
+        # lente hacia "out" y viceversa (ver acción focus_out más abajo).
+        start_focus("out")
         return
 
     if action == "focus_out":
@@ -865,7 +1088,7 @@ def on_press(name):
         set_optics_state(focus="MF", focus_mode="manual")
         # En modo manual el LED de autofocus debe estar apagado
         set_led("autofocus", True)
-        start_focus("out")
+        start_focus("in")
         return
 
     if action == "autofocus":

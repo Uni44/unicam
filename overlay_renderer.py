@@ -79,6 +79,19 @@ class OverlayRenderer:
         "show_audio": True,
         "show_camera": True,
         "show_thirds": True,
+        "show_alerts": True,     # banners de alerta + widgets en rojo/ámbar
+        "alert_border": True,    # marco rojo parpadeante en alertas críticas
+    }
+
+    # Umbrales de alertas (ajustables). Batería en %, storage en GB libres.
+    ALERT_THRESHOLDS = {
+        "battery_warn": 50,
+        "battery_crit": 20,
+        "storage_warn_gb": 2,
+        "storage_crit_gb": 1,
+        "mb_per_minute": 100,            # igual a ESTIMADO_MB_POR_MINUTO de video_rec.py
+        "network_warn_quality": 2,       # calidad <= 2 (de 5) = red débil
+        "network_alert_when_idle": False,  # False: solo alerta de red si está transmitiendo
     }
 
     def __init__(self, width=1920, height=1080, out_path=None, overlay=None, overlay_scale=1.8):
@@ -144,6 +157,13 @@ class OverlayRenderer:
         # iguales para un width/height dado, así que se renderizan una sola
         # vez y se componen por encima en cada frame en vez de recalcularlas.
         self._thirds_layer = None
+
+        # Alertas: una vez levantada, cada alerta se mantiene `_alert_hold`
+        # segundos aunque la condición desaparezca, para que no titile y el
+        # operador alcance a leerla.
+        self._alert_seen = {}
+        self._alert_hold = 5.0
+        self.max_alerts = 4
 
     def _load_fonts(self):
         font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
@@ -394,6 +414,16 @@ class OverlayRenderer:
         draw.line((x0 + pad_w, y0 + pad_h, x1 - pad_w, y1 - pad_h), fill=color, width=self.stroke_w + 1)
         draw.line((x0 + pad_w, y1 - pad_h, x1 - pad_w, y0 + pad_h), fill=color, width=self.stroke_w + 1)
 
+    def _icon_alert(self, draw, x, y, s, color=(255, 255, 255, 255), bg=(0, 0, 0, 255)):
+        """Triángulo de advertencia con '!' (se dibuja sobre el banner, sin badge)."""
+        cx = x + s / 2
+        draw.polygon([(cx, y), (x + s, y + s), (x, y + s)], fill=color)
+        bar_w = max(s * 0.10, 2)
+        draw.rectangle((cx - bar_w / 2, y + s * 0.36, cx + bar_w / 2, y + s * 0.68), fill=bg)
+        dot_r = max(s * 0.06, 1.5)
+        dot_y = y + s * 0.82
+        draw.ellipse((cx - dot_r, dot_y - dot_r, cx + dot_r, dot_y + dot_r), fill=bg)
+
     # -------------------------------------------------------------------
     # Guía de composición
     # -------------------------------------------------------------------
@@ -473,9 +503,11 @@ class OverlayRenderer:
             return "2K"
         if max_dim >= 2048:
             return "QHD"
+        if max_dim >= 1920:
+            return "FHD"
         if max_dim >= 1280:
             return "HD"
-        return "FHD"
+        return "¿?"
 
     def draw_video(self, draw, state):
         """Cámara + formato/fps (ej. 'FHD  30p') arriba centrado."""
@@ -560,10 +592,16 @@ class OverlayRenderer:
         line1 = f"{device} {free_gb}GB"
         line2 = remaining
 
+        alert_col = self._alert_color(state, "storage")
+        kw = {"fill": alert_col} if alert_col else {}
+
+        def icon_fn(d, ix, iy, sz):
+            self._icon_drive(d, ix, iy, sz, color=alert_col or (255, 255, 255, 255))
+
         self._draw_icon_text_left(draw, self.margin, self._storage_row_y(1),
-                                   self._icon_drive, self.icon_sm, line1, self.font_small)
+                                   icon_fn, self.icon_sm, line1, self.font_small, **kw)
         indent = self.icon_sm + self._icon_gap()
-        draw_text_outline(draw, (self.margin + indent, self._storage_row_y(0)), line2, self.font_small)
+        draw_text_outline(draw, (self.margin + indent, self._storage_row_y(0)), line2, self.font_small, **kw)
 
     def draw_battery(self, draw, state):
         """Icono de batería + porcentaje, con patrones claros para carga,
@@ -584,16 +622,18 @@ class OverlayRenderer:
         right_x = self.width - self.margin
         body_x0 = right_x - body_w - nub_w
 
-        fill_color = (255, 60, 60, 255) if percent <= 15 else (255, 255, 255, 255)
+        alert_col = self._alert_color(state, "battery")
+        base_col = alert_col or (255, 255, 255, 255)
+        fill_color = alert_col or ((255, 60, 60, 255) if percent <= 15 else (255, 255, 255, 255))
 
         draw.rounded_rectangle(
             [body_x0, y, body_x0 + body_w, y + body_h],
-            radius=2, outline="white", width=2
+            radius=2, outline=base_col, width=2
         )
         nub_h = body_h // 2
         draw.rectangle(
             [body_x0 + body_w, y + (body_h - nub_h) // 2, body_x0 + body_w + nub_w, y + (body_h - nub_h) // 2 + nub_h],
-            fill="white"
+            fill=base_col
         )
         inner_pad = 2
         fill_w = int((body_w - inner_pad * 2) * (percent / 100.0))
@@ -631,7 +671,8 @@ class OverlayRenderer:
             suffix = ""
 
         label = f"{percent}%{suffix}"
-        self._draw_text_right(draw, body_x0 - int(6 * self.scale), y - int(2 * self.scale), label, self.font_small)
+        label_kw = {"fill": alert_col} if alert_col else {}
+        self._draw_text_right(draw, body_x0 - int(6 * self.scale), y - int(2 * self.scale), label, self.font_small, **label_kw)
 
     def draw_network(self, draw, state):
         """Ícono de tipo de red (wifi / lan / offline) + barras de señal +
@@ -646,6 +687,7 @@ class OverlayRenderer:
         max_h = int(16 * self.scale)
         min_h = int(5 * self.scale)
 
+        alert_col = self._alert_color(state, "network")
         y = self._row_y(1)
         total_w = n_bars * bar_w + (n_bars - 1) * gap
         x0 = self.width - self.margin - total_w
@@ -654,13 +696,14 @@ class OverlayRenderer:
         for i in range(n_bars):
             bar_h = min_h + int((max_h - min_h) * (i + 1) / n_bars)
             filled = i < quality
-            color = (255, 255, 255, 255) if filled else (110, 110, 110, 180)
+            color = (alert_col or (255, 255, 255, 255)) if filled else (110, 110, 110, 180)
             bx = x0 + i * (bar_w + gap)
             draw.rectangle([bx, base_y - bar_h, bx + bar_w, base_y], fill=color)
 
         label = kind if kind in {"LAN", "WAN", "WIFI", "OFFLINE"} else kind
         label_y = y + int(2 * self.scale)
-        self._draw_text_right(draw, x0 - int(8 * self.scale), label_y, label, self.font_small)
+        label_kw = {"fill": alert_col} if alert_col else {}
+        self._draw_text_right(draw, x0 - int(8 * self.scale), label_y, label, self.font_small, **label_kw)
 
         if kind == "WIFI":
             icon_fn = self._icon_wifi
@@ -668,6 +711,9 @@ class OverlayRenderer:
             icon_fn = self._icon_lan
         else:
             icon_fn = self._icon_offline
+        if alert_col and kind != "OFFLINE":
+            _base_icon = icon_fn
+            icon_fn = lambda d, ix, iy, sz, f=_base_icon: f(d, ix, iy, sz, color=alert_col)
         tw, _ = self._text_size(draw, label, self.font_small)
         icon_right_edge = x0 - int(8 * self.scale) - tw - self._icon_gap()
         icon_y = label_y + (self.font_small.size - self.icon_sm) // 2
@@ -726,6 +772,162 @@ class OverlayRenderer:
         red_zone_start = bar_x0 + int(bar_w * 0.90)
         draw.line([red_zone_start, bar_y, red_zone_start, bar_y + bar_h], fill=(255, 0, 0, 220), width=max(int(2 * self.scale), 1))
         self._draw_text_right(draw, right_x, bar_y - int(2 * self.scale), f"{level}%", self.font_small)
+
+    # -------------------------------------------------------------------
+    # Alertas (encoder / batería / red / almacenamiento)
+    # -------------------------------------------------------------------
+
+    _ALERT_RANK = {"crit": 0, "warn": 1}
+    _ALERT_ORDER = {"encoder": 0, "storage": 1, "battery": 2, "network": 3}
+
+    @staticmethod
+    def _blink_on():
+        # Cambia cada segundo: el overlay se regenera ~1 vez/s, así que
+        # alternar por segundo se ve como parpadeo real.
+        return int(time.time()) % 2 == 0
+
+    def _alert_color(self, state, key):
+        """Color del widget según su alerta activa (None si está todo OK)."""
+        if not self.overlay.get("show_alerts", True):
+            return None
+        level = (state.get("alert_levels") or {}).get(key)
+        if level == "crit":
+            return (255, 60, 60, 255)
+        if level == "warn":
+            return (255, 190, 0, 255)
+        return None
+
+    def _compute_alerts(self, state):
+        """Devuelve la lista de alertas instantáneas [{key, level, text}]."""
+        th = self.ALERT_THRESHOLDS
+        recording = bool(state.get("recording", False))
+        streaming = bool(state.get("streaming", False))
+        found = []
+
+        # Encoder: lo publica video_rec.get_rec_health() (o state["encoder"]).
+        enc = state.get("encoder") or {}
+        if enc.get("level") in ("warn", "crit"):
+            found.append({"key": "encoder", "level": enc["level"],
+                          "text": str(enc.get("message") or "ENCODER CON PROBLEMAS")})
+
+        # Almacenamiento
+        storage = state.get("storage") or {}
+        if storage:
+            try:
+                free_gb = int(storage.get("free_gb", 0) or 0)
+            except Exception:
+                free_gb = 0
+            if str(storage.get("remaining", "")) == "--":
+                found.append({"key": "storage", "level": "crit" if recording else "warn",
+                              "text": "SIN ALMACENAMIENTO"})
+            elif free_gb <= 0:
+                found.append({"key": "storage", "level": "crit", "text": "DISCO LLENO (<1GB)"})
+            elif free_gb <= th["storage_warn_gb"]:
+                mins = int(free_gb * 1024 / th["mb_per_minute"])
+                level = "crit" if free_gb <= th["storage_crit_gb"] else "warn"
+                found.append({"key": "storage", "level": level,
+                              "text": f"POCO ESPACIO {free_gb}GB (~{mins} MIN)"})
+
+        # Batería (si está cargando no se alerta por porcentaje)
+        battery = state.get("battery") or {}
+        if battery:
+            status = str(battery.get("status") or battery.get("power_state") or "").lower()
+            charging = status in ("charging", "cargando")
+            try:
+                percent = int(battery.get("percent"))
+            except Exception:
+                percent = None
+            if status in ("error", "sensor_error"):
+                found.append({"key": "battery", "level": "warn", "text": "BATERIA: ERROR DE SENSOR"})
+            elif not charging and percent is not None:
+                if percent <= th["battery_crit"]:
+                    found.append({"key": "battery", "level": "crit", "text": f"BATERIA CRITICA {percent}%"})
+                elif percent <= th["battery_warn"]:
+                    found.append({"key": "battery", "level": "warn", "text": f"BATERIA BAJA {percent}%"})
+
+        # Red (solo importa si se está transmitiendo, salvo que se configure)
+        network = state.get("network") or {}
+        if network and (streaming or th["network_alert_when_idle"]):
+            kind = str(network.get("kind", "OFFLINE") or "OFFLINE").upper()
+            try:
+                quality = int(network.get("quality", 0) or 0)
+            except Exception:
+                quality = 0
+            if kind == "OFFLINE" or network.get("connected") is False:
+                found.append({"key": "network", "level": "crit" if streaming else "warn",
+                              "text": "SIN RED"})
+            elif quality <= th["network_warn_quality"]:
+                found.append({"key": "network", "level": "warn", "text": "RED DEBIL"})
+
+        return found
+
+    def _hold_alerts(self, current):
+        """Histéresis: mantiene cada alerta `_alert_hold` s después de su
+        última detección. Devuelve la lista ordenada (críticas primero)."""
+        now = time.time()
+        for alert in current:
+            self._alert_seen[alert["key"]] = {"alert": alert, "ts": now}
+        out = []
+        for key, rec in list(self._alert_seen.items()):
+            if now - rec["ts"] > self._alert_hold:
+                del self._alert_seen[key]
+            else:
+                out.append(rec["alert"])
+        out.sort(key=lambda a: (self._ALERT_RANK.get(a["level"], 9),
+                                self._ALERT_ORDER.get(a["key"], 9)))
+        return out
+
+    def draw_alerts(self, draw, state):
+        """Banners centrados bajo la barra superior. Crítica = rojo que
+        parpadea (nunca desaparece: alterna rojo vivo / rojo oscuro).
+        Advertencia = ámbar fijo con texto negro."""
+        alerts = (state.get("alerts") or [])[: self.max_alerts]
+        if not alerts:
+            return
+        blink_on = self._blink_on()
+        font = self.font_big
+        gap = self._icon_gap() * 2
+        pad_x = int(16 * self.scale)
+        pad_y = int(7 * self.scale)
+        icon_s = int(font.size * 1.05)
+        radius = max(int(8 * self.scale), 4)
+        border_w = max(int(2 * self.scale), 1)
+        y = self.margin + int(self.line_h * 1.5)
+
+        for alert in alerts:
+            crit = alert.get("level") == "crit"
+            text = str(alert.get("text", ""))
+            bbox = draw.textbbox((0, 0), text, font=font)
+            tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+            box_h = max(th, icon_s) + pad_y * 2
+            box_w = icon_s + gap + tw + pad_x * 2
+            x0 = (self.width - box_w) // 2
+
+            if crit:
+                bg = (210, 0, 0, 240) if blink_on else (100, 0, 0, 240)
+                fg = (255, 255, 255, 255)
+            else:
+                bg = (255, 176, 0, 240)
+                fg = (0, 0, 0, 255)
+
+            draw.rounded_rectangle((x0, y, x0 + box_w, y + box_h), radius=radius,
+                                   fill=bg, outline=(0, 0, 0, 255), width=border_w)
+            icon_x = x0 + pad_x
+            self._icon_alert(draw, icon_x, y + (box_h - icon_s) // 2, icon_s, color=fg, bg=bg)
+            text_x = icon_x + icon_s + gap - bbox[0]
+            text_y = y + (box_h - th) // 2 - bbox[1]
+            draw_text_outline(draw, (text_x, text_y), text, font, fill=fg,
+                              outline="black" if crit else bg,
+                              stroke_width=1 if crit else 0)
+            y += box_h + int(6 * self.scale)
+
+    def draw_alert_border(self, draw, state):
+        """Marco rojo alrededor de todo el cuadro cuando hay alerta crítica."""
+        if not any(a.get("level") == "crit" for a in (state.get("alerts") or [])):
+            return
+        color = (255, 0, 0, 235) if self._blink_on() else (255, 0, 0, 90)
+        t = max(int(5 * self.scale), 4)
+        draw.rectangle((0, 0, self.width - 1, self.height - 1), outline=color, width=t)
 
     # -------------------------------------------------------------------
     # Composición final
@@ -1065,6 +1267,22 @@ class OverlayRenderer:
 
         resolved.setdefault("mode", "REC" if resolved.get("recording") else "LIVE")
         self._update_timer_state(resolved)
+
+        # Salud del encoder de grabación (video_rec.get_rec_health). Si el
+        # proveedor de estado ya trae state["encoder"], se respeta.
+        if "encoder" not in resolved:
+            try:
+                import video_rec as video_rec_module
+                health = video_rec_module.get_rec_health()
+                if health.get("active"):
+                    resolved["encoder"] = health
+            except Exception:
+                pass
+
+        if "alerts" not in resolved:
+            resolved["alerts"] = self._hold_alerts(self._compute_alerts(resolved))
+        resolved["alert_levels"] = {a.get("key"): a.get("level")
+                                    for a in resolved["alerts"] if a.get("key")}
         return resolved
 
     def render_overlay(self, state=None):
@@ -1101,6 +1319,10 @@ class OverlayRenderer:
             self.draw_audio_meter(draw, state)
         if cfg.get("show_camera", True):
             self.draw_camera_number(draw, state)
+        if cfg.get("show_alerts", True):
+            if cfg.get("alert_border", True):
+                self.draw_alert_border(draw, state)
+            self.draw_alerts(draw, state)
 
         return base
 

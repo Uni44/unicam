@@ -48,7 +48,7 @@ def start_drm_preview(picam2):
             except Exception:
                 pass
         time.sleep(0.2)
-        picam2.start_preview(DrmPreview(x=0, y=0, width=2560, height=1440)) #LA SALIDA POR HDMI ESTA FIJADO A 2k
+        picam2.start_preview(DrmPreview(x=0, y=0, width=1920, height=1080)) #LA SALIDA POR HDMI ESTA FIJADO A 2k
         logger.info("✅ DrmPreview iniciado para HDMI")
         return True
     except Exception as e:

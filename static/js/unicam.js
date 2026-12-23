@@ -421,8 +421,119 @@ function attachOpticsControls() {
   }
 }
 
-function setHdmiOverlay(enabled) {
-  return fetch('/api/hdmi-overlay', {
+// --- Presets de zoom/foco: tap corto = cargar, mantener apretado = guardar ---
+// Mismo criterio que se pensó para los botones físicos, para que el
+// comportamiento sea consistente entre web y GPIO el día que se agreguen.
+const PRESET_HOLD_MS = 1200; // tiempo mínimo mantenido para que cuente como "guardar"
+
+async function loadPreset(slot) {
+  try {
+    const response = await fetch(`/api/optics/presets/${slot}/load`, { method: 'POST' });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      showNotification(data.message || `No se pudo cargar el preset ${slot}`, 'error');
+      return false;
+    }
+    showNotification(`Preset ${slot} cargado`, 'success');
+    await fetchOpticsStatus();
+    return true;
+  } catch (error) {
+    console.warn('No se pudo cargar el preset', error);
+    showNotification('Error de red al cargar el preset', 'error');
+    return false;
+  }
+}
+
+async function savePreset(slot) {
+  try {
+    const response = await fetch(`/api/optics/presets/${slot}/save`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      showNotification(data.message || `No se pudo guardar el preset ${slot}`, 'error');
+      return false;
+    }
+    showNotification(`Posición actual guardada en preset ${slot}`, 'success');
+    return true;
+  } catch (error) {
+    console.warn('No se pudo guardar el preset', error);
+    showNotification('Error de red al guardar el preset', 'error');
+    return false;
+  }
+}
+
+function attachPresetControls() {
+  document.querySelectorAll('[data-preset-slot]').forEach((button) => {
+    const slot = button.dataset.presetSlot;
+    let holdTimer = null;
+    let saveTriggered = false;
+    const originalLabel = button.textContent;
+
+    const clearHoldTimer = () => {
+      if (holdTimer) {
+        clearTimeout(holdTimer);
+        holdTimer = null;
+      }
+    };
+
+    const onPointerDown = (event) => {
+      event.preventDefault();
+      if (typeof event.pointerId !== 'undefined') {
+        try {
+          button.setPointerCapture(event.pointerId);
+        } catch (err) {
+          // Ignorar si no hay captura disponible.
+        }
+      }
+      saveTriggered = false;
+      button.classList.add('preset-holding');
+      holdTimer = setTimeout(async () => {
+        saveTriggered = true;
+        button.classList.remove('preset-holding');
+        button.textContent = 'GUARDANDO...';
+        await savePreset(slot);
+        button.textContent = originalLabel;
+      }, PRESET_HOLD_MS);
+    };
+
+    const onPointerUp = async (event) => {
+      if (typeof event?.pointerId !== 'undefined') {
+        try {
+          button.releasePointerCapture(event.pointerId);
+        } catch (err) {
+          // Ignorar si no se pudo soltar la captura.
+        }
+      }
+      button.classList.remove('preset-holding');
+      clearHoldTimer();
+      if (saveTriggered) {
+        // El guardado ya se disparó (y ya restauró el label); no hacer nada más.
+        return;
+      }
+      button.textContent = 'CARGANDO...';
+      await loadPreset(slot);
+      button.textContent = originalLabel;
+    };
+
+    const onPointerCancel = () => {
+      button.classList.remove('preset-holding');
+      clearHoldTimer();
+      saveTriggered = false;
+      button.textContent = originalLabel;
+    };
+
+    button.addEventListener('pointerdown', onPointerDown, { passive: false });
+    button.addEventListener('pointerup', onPointerUp);
+    button.addEventListener('pointercancel', onPointerCancel);
+    button.addEventListener('pointerleave', onPointerCancel);
+    button.addEventListener('contextmenu', (event) => event.preventDefault());
+  });
+}
+
+function setHdmiOverlay(enabled) {  return fetch('/api/hdmi-overlay', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ enabled: !!enabled })
@@ -446,6 +557,7 @@ window.addEventListener('DOMContentLoaded', () => {
   connectTalkback();
   attachTalkbackControls();
   attachOpticsControls();
+  attachPresetControls();
   attachHdmiOverlayToggle();
   fetchOpticsStatus();
 });
@@ -485,7 +597,7 @@ setInterval(() => {
 }, 1000);
 
 const sliders = [
-  'Brightness','Contrast','Saturation','Sharpness','ColourTemperature','ColourGains','ExposureTime','ExposureValue','AnalogueGain','AeFlickerPeriod','LensPosition','SyncFrames','AfWindows','FrameDurationLimits','ScalerCrop'
+  'Brightness','Contrast','Saturation','Sharpness','ColourTemperature','ColourGains','ExposureTime','ExposureValue','AnalogueGain','AeFlickerPeriod','LensPosition','SyncFrames','AfWindows','FrameDurationLimits','ScalerCrop','mic_volume','audio_monitor_volume'
 ];
 const checks = ['AwbEnable','AeEnable','AfTrigger','StatsOutputEnable','CnnEnableInputTensor','AutoReconnect','audio_monitor_enabled','hdmi_overlay','hdmi_fallback_enabled','encoder_warning_enabled'];
 const selects = ['AwbMode','AeExposureMode','AeConstraintMode','AeMeteringMode','AeFlickerMode','NoiseReductionMode','HdrMode','AfMode','AfRange','AfSpeed','AfMetering','AfPause','SyncMode','ExposureTimeMode','AnalogueGainMode','resolution','fps','modo','bitrate','preset','protocolo_stream','hdmi','storage_mode','audio_monitor_output'];
@@ -535,6 +647,10 @@ function cargarConfiguracion() {
         const hasValue = Array.from(storageUsbSelect.options).some(opt => opt.value === storageUsbInput.value);
         if (hasValue) storageUsbSelect.value = storageUsbInput.value;
       }
+      ['mic_volume', 'audio_monitor_volume'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el && el.nextElementSibling) el.nextElementSibling.textContent = el.value;
+      });
       actualizarSlidersAuto();
       actualizarVisibilidadAlmacenamiento();
       renderEncoderWarning(config.encoder_warning || null);

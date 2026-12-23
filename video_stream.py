@@ -5,7 +5,7 @@ import logging
 from picamera2 import Picamera2
 from picamera2.previews import DrmPreview
 from overlay_utils import start_overlay_updater
-from camera_config import aplicar_camara_config, generar_sdp, CONFIG, picam2, load_config, changeRunningCamera, build_audio_monitor_plan, resolve_audio_monitor_plan
+from camera_config import aplicar_camara_config, generar_sdp, CONFIG, picam2, load_config, changeRunningCamera, build_audio_monitor_plan, resolve_audio_monitor_plan, AudioMonitor
 from talkback import ensure_fifo, start_talkback_feeder, FIFO_PATH
 from camera_utils import release_camera_resources
 import os
@@ -55,7 +55,7 @@ def start_drm_preview(picam2):
             except Exception:
                 pass
         time.sleep(0.2)
-        picam2.start_preview(DrmPreview(x=0, y=0, width=2560, height=1440)) #LA SALIDA POR HDMI ESTA FIJADO A 2k
+        picam2.start_preview(DrmPreview(x=0, y=0, width=1920, height=1080)) #LA SALIDA POR HDMI ESTA FIJADO A 2k
         logger.info("✅ DrmPreview iniciado para HDMI")
         return True
     except Exception as e:
@@ -257,7 +257,7 @@ def video_stream_thread():
     cmd_srt.extend(['-flush_packets', '1', '-f', 'mpegts', srt_url])
 
     proc = None
-    monitor_proc = None
+    monitor = None
     
     if CONFIG.get("protocolo_stream") == "RTSP":
         # ensure XDG_RUNTIME_DIR for SDL/Wayland before launching
@@ -273,26 +273,28 @@ def video_stream_thread():
 
     if audio_plan.get('enabled'):
         monitor_output = audio_plan.get('monitor_output') or 'default'
-        monitor_cmd = [
-            'ffmpeg', '-y', '-hide_banner', '-loglevel', 'warning', '-nostats',
-            '-thread_queue_size', '4096',
-            '-f', 'alsa', '-ar', '48000', '-ac', '1',
-            '-i', audio_plan.get('monitor_source'),
-            '-thread_queue_size', '4096',
-            '-f', 's16le', '-ar', '48000', '-ac', '1',
-            '-i', FIFO_PATH,
-            '-filter_complex',
-            '[0:a]aresample=async=1:min_hard_comp=0.100:first_pts=0[a0];'
-            '[1:a]aresample=async=1:min_hard_comp=0.100:first_pts=0[a1];'
-            '[a0][a1]amix=inputs=2:duration=first:dropout_transition=0[aout]',
-            '-map', '[aout]',
-            '-f', 'alsa', monitor_output
-        ]
-        with open("audio_monitor_log.txt", "wb") as f:
-            monitor_proc = subprocess.Popen(monitor_cmd, stdout=f, stderr=subprocess.STDOUT)
-            if monitor_proc.poll() is not None:
-                logger.warning("El proceso del monitor de audio falló al arrancar; se desactiva el monitor")
-                monitor_proc = None
+        monitor_source = audio_plan.get('monitor_source')
+
+        def build_monitor_cmd(gain, src=monitor_source, out=monitor_output):
+            return [
+                'ffmpeg', '-y', '-hide_banner', '-loglevel', 'warning', '-nostats',
+                '-thread_queue_size', '4096',
+                '-f', 'alsa', '-ar', '48000', '-ac', '1',
+                '-i', src,
+                '-thread_queue_size', '4096',
+                '-f', 's16le', '-ar', '48000', '-ac', '1',
+                '-i', FIFO_PATH,
+                '-filter_complex',
+                '[0:a]aresample=async=1:min_hard_comp=0.100:first_pts=0[a0];'
+                '[1:a]aresample=async=1:min_hard_comp=0.100:first_pts=0[a1];'
+                '[a0][a1]amix=inputs=2:duration=first:dropout_transition=0[mix];'
+                f'[mix]volume={gain:.2f}[aout]',
+                '-map', '[aout]',
+                '-f', 'alsa', out
+            ]
+
+        monitor = AudioMonitor(build_monitor_cmd)
+        monitor.start()
 
     stream_proc = proc
 
@@ -322,7 +324,9 @@ def video_stream_thread():
                 proc.stdin.close()
             except Exception:
                 pass
-        for p in [proc, monitor_proc]:
+        if monitor:
+            monitor.stop()
+        for p in [proc]:
             if p:
                 try:
                     p.terminate()

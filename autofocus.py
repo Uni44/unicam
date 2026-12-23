@@ -479,10 +479,35 @@ class SmoothContinuousAF:
         logger.info("AF hill-climb final: focus=%s score=%.3f", best_focus, best_score)
         return best_focus, best_score
 
+    def _wait_for_valid_score(self, timeout=5.0, poll_interval=0.15):
+        """Espera hasta conseguir una lectura de nitidez real (>0) antes de
+        fijar el baseline inicial. Sin esto, si el hilo de AF arranca antes
+        de que la cámara esté lista (carrera real: 'AF frame: no active
+        camera available' en los logs), el primer score sale en 0.0 y ese
+        0.0 queda fijado como baseline PARA SIEMPRE: el chequeo de drop()
+        nunca vuelve a disparar (baseline=0 contra cualquier score real da
+        SIEMPRE un drop negativo, nunca cruza el threshold) y encima la
+        búsqueda inicial (warm-start + full search) se salta entera porque
+        exige score > 0.0. Resultado: el autofoco arranca completamente
+        sordo y se queda así hasta apagarlo y prenderlo de nuevo a mano.
+        """
+        deadline = time.monotonic() + timeout
+        score = 0.0
+        while time.monotonic() < deadline:
+            score = self._sharpness()
+            if score > 0.0:
+                return score
+            time.sleep(poll_interval)
+        logger.warning(
+            "AF: no se consiguió una lectura de nitidez real en %.1fs, arrancando con score=%.3f (posible cámara aún no lista)",
+            timeout, score,
+        )
+        return score
+
     def run(self):
         self._running = True
         logger.info("AF loop started")
-        score = self._sharpness()
+        score = self._wait_for_valid_score()
         self._baseline_sharpness = score
         logger.info("AF baseline initialized to %.3f", score)
 
@@ -547,7 +572,14 @@ class SmoothContinuousAF:
                     if predicted is not None:
                         logger.info("AF salto por tabla: zoom=%s -> focus predicho=%s", zoom_pos, predicted)
                         self._move_smooth(predicted)
-                        _, new_best = self._hill_climb_search(search_range=300, coarse_step=60)
+                        # Antes search_range=300/coarse_step=60: confiaba casi a
+                        # ciegas en la tabla y con un paso grueso. Si la tabla
+                        # tiene error de interpolación (normal, no es exacta en
+                        # cada punto), esto se quedaba corto para encontrar el
+                        # pico real -> quedaba "cerca pero no enfocado". Con
+                        # coarse_step más chico y más rango, la corrección post-
+                        # zoom busca en serio en vez de confirmar de pasada.
+                        _, new_best = self._hill_climb_search(search_range=500, coarse_step=30)
                     else:
                         logger.info("AF recalibrando por cambio externo (zoom) sin tabla para zoom=%s", zoom_pos)
                         _, new_best = self._hill_climb_search(
@@ -565,9 +597,9 @@ class SmoothContinuousAF:
             if self._suppress_drop:
                 time.sleep(self.sample_interval)
                 continue
-            if self._baseline_sharpness is None:
+            if self._baseline_sharpness is None or self._baseline_sharpness <= 0.0:
                 self._baseline_sharpness = score
-                logger.info("AF baseline initialized to %.3f", score)
+                logger.info("AF baseline (re)inicializado a %.3f", score)
             # Cooldown: recién terminó una búsqueda, dejamos que la
             # exposición/pipeline de la cámara se asiente antes de volver
             # a chequear drops. Sin esto, un score transitorio (tomado

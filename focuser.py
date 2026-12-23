@@ -20,7 +20,15 @@ class Focuser:
 
     opts = {
         OPT_FOCUS: {"REG_ADDR": 0x01, "MIN_VALUE": 0, "MAX_VALUE": 20000, "RESET_ADDR": 0x0B},
-        OPT_ZOOM: {"REG_ADDR": 0x00, "MIN_VALUE": 3000, "MAX_VALUE": 20000, "RESET_ADDR": 0x0A},
+        # MIN_VALUE era 3000 (rango original, antes de calibrate_focuser_range.py).
+        # gpio_control.py ya asume raw 0-20000 para el zoom (PHYSICAL_ZOOM_MIN=0.56
+        # mapea a raw=0), pero acá seguía en 3000 -> set() clampeaba en silencio
+        # cualquier valor por debajo de 3000, así que el software creía haber
+        # bajado el zoom hasta 0.56x pero el motor se quedaba pegado en el punto
+        # de raw=3000 (~1.0x viejo). Si volvés a correr calibrate_focuser_range.py
+        # y confirma que 0 sigue siendo seguro para el motor, este es el valor
+        # correcto; si no, hay que volver a poner el mínimo real que haya salido.
+        OPT_ZOOM: {"REG_ADDR": 0x00, "MIN_VALUE": 0, "MAX_VALUE": 20000, "RESET_ADDR": 0x0A},
         OPT_IRCUT: {"REG_ADDR": 0x0C, "MIN_VALUE": 0x00, "MAX_VALUE": 0x01, "RESET_ADDR": None},
     }
 

@@ -15,7 +15,7 @@ import shutil
 import yappi
 import logging
 from camera_config import (
-    save_config, get_camera_config, update_camera_config, CONFIG, getRunningCamera, list_mics, list_audio_outputs, list_storage_targets, resolve_storage_dir, load_config, get_storage_base_path, apply_digital_zoom_to_active_cameras
+    save_config, get_camera_config, update_camera_config, CONFIG, getRunningCamera, list_mics, list_audio_outputs, apply_audio_volumes, list_storage_targets, resolve_storage_dir, load_config, get_storage_base_path, apply_digital_zoom_to_active_cameras
 )
 from media_cleanup import cleanup_media_directories
 from encoder_guard import evaluate_encoder_warning
@@ -133,6 +133,8 @@ def api_update_camera_config():
     save_config(data)
     new_cfg = load_config()
     new_mode = new_cfg.get("modo")
+    if any(old_cfg.get(k) != new_cfg.get(k) for k in ("mic_volume", "audio_monitor_volume", "mic")):
+        threading.Thread(target=apply_audio_volumes, args=(new_cfg,), daemon=True).start()
     if old_mode != new_mode:
         switch_camera_mode(old_mode, new_mode)
     else:
@@ -280,13 +282,12 @@ def start_mode(mode):
         try:
             import gpio_control
             gpio_control.stop_focus()
-            gpio_control.FOCUS_MODE = 'autofocus'
-            gpio_control.set_optics_state(focus='AF-C', focus_mode='autofocus')
-            gpio_control.set_led('autofocus', False)
             gpio_control._stop_continuous_autofocus()
-            gpio_control._start_continuous_autofocus()
+            gpio_control.FOCUS_MODE = 'manual'
+            gpio_control.set_optics_state(focus='MF', focus_mode='manual')
+            gpio_control.set_led('autofocus', True)
         except Exception as exc:
-            logging.warning(f"No se pudo activar autofocus al arrancar la cámara: {exc}")
+            logging.warning(f"No se pudo dejar autofocus desactivado al arrancar la cámara: {exc}")
     except Exception as e:
         logging.error(f"Error iniciando modo {mode}: {e}")
 
@@ -398,6 +399,43 @@ def api_optics_control():
         return jsonify({"status": "ok", "action": action, "focus_mode": getattr(gpio_control, 'FOCUS_MODE', 'manual')})
 
     return jsonify({"status": "error", "message": "Acción no soportada"}), 400
+
+@app.route('/api/optics/presets', methods=['GET'])
+def api_optics_presets_list():
+    return jsonify({"presets": gpio_control.list_presets()})
+
+@app.route('/api/optics/presets/<slot>/save', methods=['POST'])
+def api_optics_presets_save(slot):
+    """Guarda la posición ACTUAL de zoom/foco en el slot indicado (1, 2 o 3)."""
+    payload = request.get_json(silent=True) or {}
+    zoom = payload.get('zoom')
+    focus = payload.get('focus')
+    try:
+        preset, ok = gpio_control.save_preset(slot, zoom=zoom, focus=focus)
+    except Exception as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 500
+    if not ok:
+        return jsonify({"status": "error", "message": "No se pudo guardar el preset en disco", "preset": preset}), 500
+    return jsonify({"status": "ok", "slot": slot, "preset": preset})
+
+@app.route('/api/optics/presets/<slot>/load', methods=['POST'])
+def api_optics_presets_load(slot):
+    """Mueve zoom y foco al preset guardado en el slot indicado."""
+    try:
+        result = gpio_control.load_preset(slot)
+    except Exception as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 500
+    if result is None:
+        return jsonify({"status": "error", "message": f"El preset '{slot}' no existe"}), 404
+    zoom_final, focus_final = result
+    return jsonify({"status": "ok", "slot": slot, "zoom": zoom_final, "focus_position": focus_final})
+
+@app.route('/api/optics/presets/<slot>', methods=['DELETE'])
+def api_optics_presets_delete(slot):
+    existed = gpio_control.delete_preset(slot)
+    if not existed:
+        return jsonify({"status": "error", "message": f"El preset '{slot}' no existe"}), 404
+    return jsonify({"status": "ok", "slot": slot})
 
 @app.route('/api/optics/calibrate', methods=['POST'])
 def api_optics_calibrate():

@@ -167,7 +167,7 @@ def load_config():
         "AeFlickerMode": "0",
         "NoiseReductionMode": "4",
         "HdrMode": "0",
-        "AfMode": "2",
+        "AfMode": "0",
         "AfRange": "0",
         "AfSpeed": "0",
         "AfMetering": "0",
@@ -194,6 +194,8 @@ def load_config():
         "mic": "",
         "audio_monitor_enabled": False,
         "audio_monitor_output": "default",
+        "mic_volume": 87,
+        "audio_monitor_volume": 100,
         "hdmi": "Full",
         "hdmi_overlay": True,
         "hdmi_fallback_enabled": True,
@@ -229,6 +231,166 @@ def normalize_audio_monitor_output(value):
     return monitor_output
 
 
+# ----------------------------------------------------------------------
+# Volumen del mic (ALSA, en vivo) y volumen del monitor (ganancia en ffmpeg)
+# ----------------------------------------------------------------------
+MIXER_CARD = "Device"  # id de la placa USB del mic si no se puede deducir (ver arecord -l)
+
+
+def _mixer_card_from_mic(mic_path):
+    s = str(mic_path or "")
+    m = re.search(r'CARD=([^,"]+)', s) or re.search(r'dsnoop:([^,"]+)', s)
+    return m.group(1) if m else MIXER_CARD
+
+
+def _amixer_controls(card, kind):
+    """Controles de la placa con capacidad kind ('cvolume' captura, 'pvolume' salida)."""
+    try:
+        out = subprocess.check_output(
+            ["amixer", "-c", str(card), "scontents"], stderr=subprocess.STDOUT
+        ).decode(errors="ignore")
+    except Exception:
+        return []
+    names = []
+    for block in re.split(r"(?=^Simple mixer control)", out, flags=re.M):
+        name = re.match(r"Simple mixer control '([^']+)'", block)
+        caps = re.search(r"Capabilities:(.*)", block)
+        if name and caps and kind in caps.group(1).split():
+            names.append(name.group(1))
+    return names
+
+
+def set_monitor_volume(percent, mic_path=None):
+    """Volumen del monitor: el Playback del control de la placa que también captura
+    (el 'Mic' de amixer), de 0 a 100. En 0 lo silencia, arriba de 0 lo activa."""
+    mic = CONFIG.get("mic") if mic_path is None else mic_path
+    if not mic or str(mic).startswith("!"):
+        return False
+    try:
+        percent = max(0, min(100, int(float(percent))))
+    except (TypeError, ValueError):
+        return False
+    card = _mixer_card_from_mic(mic)
+    both = set(_amixer_controls(card, "cvolume")) & set(_amixer_controls(card, "pvolume"))
+    state = "unmute" if percent > 0 else "mute"
+    ok = False
+    for name in sorted(both):
+        r = subprocess.run(
+            ["amixer", "-c", card, "sset", name, "playback", f"{percent}%", state],
+            capture_output=True,
+        )
+        ok = ok or r.returncode == 0
+    return ok
+
+
+def apply_audio_volumes(cfg=None):
+    cfg = cfg if cfg is not None else CONFIG
+    mic = cfg.get("mic")
+    ok_mic = set_mic_volume(cfg.get("mic_volume", 87), mic)
+    ok_mon = set_monitor_volume(cfg.get("audio_monitor_volume", 100), mic)
+    return ok_mic or ok_mon
+
+
+def set_mic_volume(percent, mic_path=None):
+    """Ajusta la captura de la placa del mic (0 a 100). Devuelve True si pudo aplicarla."""
+    mic = CONFIG.get("mic") if mic_path is None else mic_path
+    if not mic or str(mic).startswith("!"):
+        return False
+    try:
+        percent = max(0, min(100, int(float(percent))))
+    except (TypeError, ValueError):
+        return False
+    card = _mixer_card_from_mic(mic)
+    ok = False
+    for name in _amixer_controls(card, "cvolume"):
+        r = subprocess.run(
+            ["amixer", "-c", card, "sset", name, "capture", f"{percent}%"],
+            capture_output=True,
+        )
+        ok = ok or r.returncode == 0
+    return ok
+
+
+def monitor_gain(cfg=None):
+    """Ganancia del monitor como factor (0.0 a 2.0) a partir de audio_monitor_volume (0 a 200 %)."""
+    cfg = cfg if cfg is not None else CONFIG
+    try:
+        pct = float(cfg.get("audio_monitor_volume", 100))
+    except (TypeError, ValueError):
+        pct = 100.0
+    return max(0.0, min(200.0, pct)) / 100.0
+
+
+class AudioMonitor:
+    """ffmpeg del monitor de audio. Si cambia audio_monitor_volume reinicia solo
+    este proceso (stream y grabación no se tocan)."""
+
+    def __init__(self, build_cmd, log_path="audio_monitor_log.txt", live=True):
+        self.build_cmd = build_cmd  # función gain -> lista de argumentos de ffmpeg
+        self.log_path = log_path
+        self.live = live
+        self.proc = None
+        self.gain = None
+        self._lock = threading.Lock()
+        self._stop_evt = threading.Event()
+
+    def _spawn(self, gain):
+        with open(self.log_path, "wb") as f:
+            self.proc = subprocess.Popen(self.build_cmd(gain), stdout=f, stderr=subprocess.STDOUT)
+        self.gain = gain
+
+    def _kill(self):
+        p, self.proc = self.proc, None
+        if p:
+            try:
+                p.terminate()
+                p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                p.kill()
+            except Exception:
+                pass
+
+    def start(self):
+        with self._lock:
+            self._kill()
+            self._spawn(monitor_gain(load_config()))
+        self._stop_evt = threading.Event()
+        if self.live:
+            threading.Thread(target=self._watch, args=(self._stop_evt,), daemon=True).start()
+
+    def _watch(self, stop_evt):
+        while not stop_evt.wait(1.0):
+            try:
+                gain = monitor_gain(load_config())
+                with self._lock:
+                    if stop_evt.is_set():
+                        return
+                    if self.proc is not None and abs(gain - self.gain) > 0.005:
+                        self._kill()
+                        self._spawn(gain)
+            except Exception:
+                pass
+
+    def stop(self):
+        self._stop_evt.set()
+        with self._lock:
+            self._kill()
+
+
+def _apply_saved_mic_volume():
+    # La placa USB puede tardar en aparecer al arrancar: reintenta unos segundos
+    for _ in range(10):
+        mic = str(CONFIG.get("mic") or "")
+        if not mic or mic.startswith("!"):
+            return
+        if apply_audio_volumes(CONFIG):
+            return
+        time.sleep(2)
+
+
+threading.Thread(target=_apply_saved_mic_volume, daemon=True).start()
+
+
 def build_audio_monitor_plan(cfg=None):
     source_cfg = cfg if cfg is not None else CONFIG
     mic_path = str(source_cfg.get("mic") or "").strip()
@@ -236,7 +398,12 @@ def build_audio_monitor_plan(cfg=None):
     if not enabled:
         return {"enabled": False, "input_device": "", "monitor_source": "", "monitor_output": ""}
 
-    monitor_source = "mic_mon"  # dsnoop compartido, definido en ~/.asoundrc
+    # El monitor escucha el mismo micrófono que eligió el usuario. Para que
+    # stream/grabación y monitor puedan abrirlo a la vez, el valor debería ser
+    # un PCM dsnoop (ej. 'mic_mon', 'dsnoop_ab13x') definido en ~/.asoundrc.
+    # Si es un hw/plughw directo y está ocupado, is_alsa_device_available()
+    # lo detecta y resolve_audio_monitor_plan() desactiva el monitor.
+    monitor_source = mic_path
     monitor_output = normalize_audio_monitor_output(source_cfg.get("audio_monitor_output"))
 
     return {
@@ -252,16 +419,20 @@ def is_alsa_device_available(device_name):
     if not device_name:
         return False
     try:
-        if device_name.startswith("dsnoop:"):
-            device_name = device_name[len("dsnoop:"):]
         result = subprocess.run(
             ["ffprobe", "-f", "alsa", "-i", device_name],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=3,
+            stderr=subprocess.PIPE,
+            timeout=8,
         )
+        if result.returncode != 0:
+            print(f"⚠️ ffprobe alsa check falló para {device_name}: {result.stderr.decode(errors='ignore').strip()}")
         return result.returncode == 0
-    except Exception:
+    except subprocess.TimeoutExpired:
+        print(f"⚠️ ffprobe alsa check timeout para {device_name}")
+        return False
+    except Exception as e:
+        print(f"⚠️ ffprobe alsa check excepción para {device_name}: {e}")
         return False
 
 
@@ -275,7 +446,7 @@ def resolve_audio_monitor_plan(cfg=None):
         return plan
 
     fallback = {
-        "enabled": True,
+        "enabled": False,
         "input_device": "",
         "monitor_source": "",
         "monitor_output": plan.get("monitor_output") or "default",
@@ -572,6 +743,62 @@ def apply_digital_zoom_to_active_cameras():
     return True
 
 
+# Tamaño de la ventana de AF centrada, como fracción del sensor completo.
+# Bajado de 0.45 a 0.28: en la práctica, la piel da mucho menos contraste
+# que objetos con textura (telas, bordes pintados, etc.), así que si algo
+# así asoma aunque sea parcialmente dentro de la ventana, le gana a la cara
+# casi siempre. Una ventana más chica reduce las chances de que eso pase.
+# Si el sujeto se mueve mucho dentro del cuadro y la ventana chica lo pierde
+# seguido, subilo un poco (ej. 0.35) -- es un balance entre "no agarrar
+# fondo" y "no perder al sujeto si no está perfectamente centrado".
+AF_WINDOW_FRACTION = 0.28
+
+
+def apply_af_center_window(picam2_obj=None, fraction=None):
+    """Configura AfMetering=Windows + AfWindows centrado, para que el
+    algoritmo de foco (y el FocusFoM que lee autofocus.py vía
+    capture_metadata()) midan nitidez SOLO en el centro del frame, no en
+    toda la imagen. Sin esto, si el fondo tiene más textura/contraste que
+    el sujeto, el fondo le gana la métrica global y el autofoco enfoca el
+    fondo en vez de a la persona -- y de paso el drop-detection (¿perdí el
+    foco?) tampoco dispara, porque el score global se sostiene mientras el
+    fondo siga nítido aunque el sujeto se desenfoque.
+
+    Las coordenadas de AfWindows están en el sistema de ScalerCropMaximum
+    (área activa completa del sensor), NO en la resolución de salida del
+    stream -- por eso full_res se lee en runtime de picam2_obj, nunca se
+    hardcodea. AfMetering=Windows aplica aunque AfMode esté en Manual (que
+    es como lo tenemos acá para no pelear con el motor I2C): el algoritmo
+    de foco sigue calculando FocusFoM en la zona indicada, solo no mueve
+    el lente él solo.
+
+    Reusa build_scaler_crop() (mismo cálculo que ya usa el zoom digital)
+    pasándole zoom_factor = 1/fraction: es la forma más directa de sacar
+    un rectángulo centrado de ese tamaño sin reimplementar la geometría.
+    """
+    if picam2_obj is None:
+        return False
+    frac = fraction if fraction is not None else AF_WINDOW_FRACTION
+    try:
+        full_res = None
+        camera_props = getattr(picam2_obj, "camera_properties", None)
+        if isinstance(camera_props, dict):
+            full_res = camera_props.get("PixelArraySize")
+        if not full_res:
+            full_res = getattr(picam2_obj, "sensor_resolution", None)
+        if not full_res:
+            print("⚠ No se pudo leer resolución del sensor, se omite ventana de AF centrada.")
+            return False
+
+        window = build_scaler_crop(full_res, 1.0 / frac, center_x=0.5, center_y=0.5)
+        picam2_obj.set_controls({"AfMetering": 1, "AfWindows": [tuple(window)]})
+        print(f"✔ Ventana de AF centrada: {tuple(window)} (fracción={frac}) sobre sensor {full_res}")
+        return True
+    except Exception as exc:
+        print(f"⚠ No se pudo aplicar ventana de AF centrada: {exc}")
+        return False
+
+
 def _apply_auto_mode_rearm_if_needed(picam2_obj, cambios, config_json, delay_seconds=0.2):
     """Rearma los modos automáticos al arrancar para que AWB/AE queden verdaderamente activos.
 
@@ -676,12 +903,14 @@ def aplicar_camara_config(picam2, todo=False):
 
     if not cambios:
         apply_digital_zoom_to_camera(picam2)
+        apply_af_center_window(picam2)
         print("✔ Sin cambios.")
         return
 
     # Aplicar solo los que cambiaron
     picam2.set_controls(cambios)
     apply_digital_zoom_to_camera(picam2)
+    apply_af_center_window(picam2)
 
     # Rearmar modos automáticos al arrancar para que AWB/AE entren correctamente en auto.
     if todo:
@@ -758,112 +987,110 @@ def _parse_dsnoop_target(pcm_name='dsnoop_mic', asoundrc_path=None):
     return None
 
 
-def list_mics(shared_pcm_name='dsnoop_mic'):
-    """Devuelve una lista de dispositivos de captura ALSA en formato usable
-    por FFmpeg/sounddevice.
-
-    Si el dispositivo detectado coincide con la tarjeta/device que envuelve
-    `shared_pcm_name` (definido en ~/.asoundrc, ej. dsnoop_mic -> hw:2,0),
-    devuelve ese nombre compartido en vez de 'plughw:card,device' — así
-    cualquier proceso (HUD, intercom, streaming) puede abrir el mic al mismo
-    tiempo sin pelearse por el device físico.
-    """
+def list_mics():
     devices = []
-    dsnoop_target = _parse_dsnoop_target(shared_pcm_name)
 
+    # Entrada fija de la cámara
+    devices.append({
+        'value': 'mic_mon',
+        'label': 'Entrada 1'
+    })
+
+    # Detectar placas USB adicionales
     try:
-        out = subprocess.check_output(['arecord', '-l'], stderr=subprocess.STDOUT).decode(errors='ignore')
-    except Exception:
-        out = ''
+        out = subprocess.check_output(
+            ['arecord', '-l'],
+            stderr=subprocess.STDOUT
+        ).decode(errors='ignore')
 
-    def _make_entry(card, device, card_label, dev_label):
-        if dsnoop_target is not None and (card, device) == dsnoop_target:
-            return {
-                'value': shared_pcm_name,
-                'label': f"{card_label} - {dev_label} (compartido vía {shared_pcm_name})",
-            }
-        return {
-            'value': f'plughw:{card},{device}',
-            'label': f"{card_label} - {dev_label} (card {card}, device {device})",
-        }
+        for line in out.splitlines():
+            line = line.strip()
 
-    # Parsear líneas tipo: card 1: Device [USB PnP Audio Device], device 0: USB Audio [USB Audio]
-    for line in out.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        m = re.match(r'card\s+(\d+):\s*(.*?)\s*\[(.*?)\],\s*device\s+(\d+):\s*(.*?)\s*\[(.*?)\]', line)
-        if m:
-            card = m.group(1)
-            card_label = m.group(3)
+            m = re.match(
+                r'card\s+(\d+):\s*(.*?)\s*\[(.*?)\],\s*device\s+(\d+):\s*(.*?)\s*\[(.*?)\]',
+                line
+            )
+
+            if not m:
+                continue
+
+            card_id = m.group(2)     # id corto de ALSA (ej. "Device", "Audio")
             device = m.group(4)
-            dev_label = m.group(6)
-            devices.append(_make_entry(card, device, card_label, dev_label))
+            card_name = m.group(3)   # nombre entre corchetes (ej. "AB13X USB Audio")
+            dev_name = m.group(6)
 
-    # Fallback leyendo /proc/asound/cards si arecord no devolvió nada
-    if not devices:
-        try:
-            with open('/proc/asound/cards', 'r') as f:
-                lines = [l.strip() for l in f.readlines() if l.strip()]
-            for l in lines:
-                # formato: 0 [bcm2835_alsa]: bcm2835_alsa - bcm2835 ALSA
-                parts = l.split(None, 2)
-                if not parts:
-                    continue
-                cardnum = parts[0]
-                label = parts[-1] if len(parts) >= 2 else f'card {cardnum}'
-                devices.append(_make_entry(cardnum, '0', label, 'device 0'))
-        except Exception:
-            pass
+            # No volver a mostrar la placa que alimenta mic_mon (card id "Device")
+            if card_id.lower() == 'device':
+                continue
 
-    # Añadir opción por defecto si no encontramos nada
-    if not devices:
-        devices.append({'value': '', 'label': 'No mic detected'})
+            # dsnoop automático de ALSA envuelto en plug: permite que grabación,
+            # monitor y demás procesos abran la misma placa a la vez sin
+            # definir nada en ~/.asoundrc. El plug convierte canales y sample
+            # rate por proceso (dsnoop solo no lo hace: una placa mono rechaza
+            # el pedido de 2 canales de ffmpeg). Se usa el id de la card (no el
+            # número) para que no se rompa si el orden cambia al reiniciar.
+            # Para device 0 se usa la forma corta 'plug:dsnoop:ID', que no
+            # tiene comas ni necesita comillas; para otros devices hay que
+            # entrecomillar el slave porque la coma separaría argumentos.
+            if str(device) == '0':
+                mic_value = f'plug:dsnoop:{card_id}'
+            else:
+                mic_value = f'plug:"dsnoop:CARD={card_id},DEV={device}"'
 
-    # Dedup y orden
-    seen = set()
-    unique = []
-    for d in devices:
-        if d['value'] in seen:
-            continue
-        unique.append(d)
-        seen.add(d['value'])
-    return unique
+            devices.append({
+                'value': mic_value,
+                'label': f'{card_name} - {dev_name}'
+            })
+
+    except Exception:
+        pass
+
+    return devices
 
 
 def list_audio_outputs():
-    """Devuelve una lista de dispositivos de salida ALSA para el monitor de audio."""
-    devices = []
+    devices = [
+        {
+            'value': 'plughw:2,0',
+            'label': 'Monitor 1'
+        }
+    ]
+
     try:
-        out = subprocess.check_output(['aplay', '-l'], stderr=subprocess.STDOUT).decode(errors='ignore')
-    except Exception:
-        out = ''
+        out = subprocess.check_output(
+            ['aplay', '-l'],
+            stderr=subprocess.STDOUT
+        ).decode(errors='ignore')
 
-    for line in out.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        m = re.match(r'card\s+(\d+):\s*(.*?)\s*\[(.*?)\],\s*device\s+(\d+):\s*(.*?)\s*\[(.*?)\]', line)
-        if m:
+        for line in out.splitlines():
+            line = line.strip()
+
+            m = re.match(
+                r'card\s+(\d+):\s*(.*?)\s*\[(.*?)\],\s*device\s+(\d+):\s*(.*?)\s*\[(.*?)\]',
+                line
+            )
+
+            if not m:
+                continue
+
             card = m.group(1)
-            card_label = m.group(3)
             device = m.group(4)
-            dev_label = m.group(6)
-            value = f'plughw:{card},{device}'   # <-- antes: f'hw:{card},{device}'
-            label = f"{card_label} - {dev_label} (card {card}, device {device})"
-            devices.append({'value': value, 'label': label})
+            card_name = m.group(3)
+            dev_name = m.group(6)
 
-    if not devices:
-        devices.append({'value': 'default', 'label': 'Default output'})
+            # HDMI 0 ya es el Monitor 1 fijo
+            if card == '0':
+                continue
 
-    seen = set()
-    unique = []
-    for d in devices:
-        if d['value'] in seen:
-            continue
-        unique.append(d)
-        seen.add(d['value'])
-    return unique
+            devices.append({
+                'value': f'plughw:{card},{device}',
+                'label': f'{card_name} - {dev_name}'
+            })
+
+    except Exception:
+        pass
+
+    return devices
 
 # Guardar configuración nueva
 def update_camera_config():
